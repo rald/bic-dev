@@ -892,6 +892,19 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
             return 0;
         }
 
+        if (strcmp(cmd, "c") == 0) {
+            history_count = 0;
+            history_start = 0;
+            wrapped_count = 0;
+            scroll_offset = 0;
+            if (chat_win) {
+                clearok(curscr, TRUE);
+                touchwin(chat_win);
+                render_chat_window(chat_win);
+            }
+            return 0;
+        }
+
         if (strncmp(cmd, "j ", 2) == 0) {
             const char *arg = cmd + 2;
             while (*arg == ' ') arg++;
@@ -1004,11 +1017,6 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
 
         send_raw_line(sock, cmd);
         return 0;
-    }
-
-    if (strcmp(input, "/quit") == 0) {
-        send_raw_line(sock, "QUIT :Leaving");
-        return 1;
     }
 
     if (*chan != '\0') {
