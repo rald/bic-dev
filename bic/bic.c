@@ -41,6 +41,21 @@ static int scroll_offset = 0; /* 0 = live bottom; >0 = visual rows scrolled up *
 static WrappedLine wrapped_buf[MAX_WRAPPED_LINES];
 static int wrapped_count = 0;
 
+static WINDOW *ui_input_win = NULL;
+static int ui_max_x = 80;
+static const char *ui_input_buf = "";
+static int ui_input_len = 0;
+static int ui_input_cursor = 0;
+
+static void sync_ui_input_state(WINDOW *input_win, int max_x,
+                                 const char *buf, int len, int cursor) {
+    ui_input_win = input_win;
+    ui_max_x = max_x;
+    ui_input_buf = buf ? buf : "";
+    ui_input_len = len;
+    ui_input_cursor = cursor;
+}
+
 enum {
     PAIR_CHAT = 1,
     PAIR_INPUT = 2,
@@ -195,6 +210,22 @@ static int utf8_display_cols(const char *s, int byte_len) {
     return cols;
 }
 
+static int utf8_prefix_bytes_for_cols(const char *s, int len, int max_cols) {
+    int cols = 0;
+    int pos = 0;
+    while (pos < len) {
+        unsigned int cp = 0;
+        int step = utf8_decode_one(s + pos, s + len, &cp);
+        int cw = codepoint_columns(cp);
+        if (cols + cw > max_cols) {
+            break;
+        }
+        cols += cw;
+        pos += step;
+    }
+    return pos;
+}
+
 #ifdef PDC_WIDE
 /* Converts a UTF-8 string slice into wchar_t (UTF-16 on Windows) and returns wchar count. */
 static int utf8_to_wide_buf(const char *src, int byte_len, wchar_t *dst, int dst_cap) {
@@ -282,12 +313,12 @@ static int get_console_rows_cols(int *out_rows, int *out_cols) {
 
 static int get_wrap_width(WINDOW *chat_win) {
     if (!chat_win) {
-        return 79;
+        return 78;
     }
     int wy = 0, wx = 0;
     getmaxyx(chat_win, wy, wx);
     (void)wy;
-    int w = wx - 1;
+    int w = wx - 2;
     return (w > 2) ? w : 2;
 }
 
@@ -460,24 +491,38 @@ static void render_chat_window(WINDOW *chat_win) {
 
     int row = 0;
     for (int i = start_i; i < end_i && row < vis_rows; i++) {
+        int max_line_cols = (wx > 2) ? (wx - 2) : 1;
+        int line_len = (int)strlen(wrapped_buf[i].text);
+        int fit_bytes = utf8_prefix_bytes_for_cols(wrapped_buf[i].text, line_len, max_line_cols);
+        int used_cols = (fit_bytes > 0) ? utf8_display_cols(wrapped_buf[i].text, fit_bytes) : 0;
+
         if (has_colors()) {
             wattron(chat_win, COLOR_PAIR(wrapped_buf[i].pair));
         }
-        draw_utf8_at(chat_win, row, 0, wrapped_buf[i].text, -1, 1);
+        if (fit_bytes > 0) {
+            draw_utf8_at(chat_win, row, 0, wrapped_buf[i].text, fit_bytes, 1);
+        }
         if (has_colors()) {
             wattroff(chat_win, COLOR_PAIR(wrapped_buf[i].pair));
+            wattron(chat_win, COLOR_PAIR(PAIR_CHAT));
+        }
+        if (wx > used_cols + 1) {
+            mvwhline(chat_win, row, used_cols, ' ', wx - used_cols - 1);
+        }
+        if (has_colors()) {
+            wattroff(chat_win, COLOR_PAIR(PAIR_CHAT));
         }
         row++;
     }
 
-    if (scroll_offset > 0 && wy > 1) {
+    if (scroll_offset > 0 && wy > 1 && wx > 1) {
         char bar[128];
         snprintf(bar, sizeof(bar), "[Scrolled up %d | PgUp/PgDn]", scroll_offset);
         if (has_colors()) {
             wattron(chat_win, COLOR_PAIR(PAIR_STATUS));
         }
-        mvwhline(chat_win, wy - 1, 0, ' ', wx);
-        mvwaddnstr(chat_win, wy - 1, 0, bar, wx - 1);
+        mvwhline(chat_win, wy - 1, 0, ' ', wx - 1);
+        mvwaddnstr(chat_win, wy - 1, 0, bar, wx - 2);
         if (has_colors()) {
             wattroff(chat_win, COLOR_PAIR(PAIR_STATUS));
         }
@@ -500,8 +545,9 @@ static void scroll_chat(WINDOW *chat_win, int delta_lines) {
     }
     if (next != scroll_offset) {
         scroll_offset = next;
+        clearok(curscr, TRUE);
+        touchwin(chat_win);
         render_chat_window(chat_win);
-        doupdate();
     }
 }
 
@@ -538,31 +584,23 @@ static void init_ui_colors(WINDOW *chat_win, WINDOW *input_win) {
     werase(input_win);
 }
 
-static int utf8_prefix_bytes_for_cols(const char *s, int len, int max_cols) {
-    int cols = 0;
-    int pos = 0;
-    while (pos < len) {
-        unsigned int cp = 0;
-        int step = utf8_decode_one(s + pos, s + len, &cp);
-        int cw = codepoint_columns(cp);
-        if (cols + cw > max_cols) {
-            break;
-        }
-        cols += cw;
-        pos += step;
-    }
-    return pos;
-}
-
 static void redraw_input_line(WINDOW *input_win, int max_x,
                               const char *buf, int len, int cursor) {
     if (!input_win) {
         return;
     }
+    if (has_colors()) {
+        wbkgd(input_win, COLOR_PAIR(PAIR_INPUT));
+    }
     werase(input_win);
     if (max_x <= 0) {
         return;
     }
+    if (has_colors()) {
+        wattron(input_win, COLOR_PAIR(PAIR_INPUT));
+        mvwhline(input_win, 0, 0, ' ', max_x);
+    }
+    touchwin(input_win);
 
     if (cursor < 0) {
         cursor = 0;
@@ -611,6 +649,9 @@ static void redraw_input_line(WINDOW *input_win, int max_x,
     if (cur_col >= max_x) {
         cur_col = max_x - 1;
     }
+    if (has_colors()) {
+        wattroff(input_win, COLOR_PAIR(PAIR_INPUT));
+    }
     wmove(input_win, 0, cur_col);
     wnoutrefresh(input_win);
     doupdate();
@@ -634,7 +675,11 @@ static void append_chat_line(WINDOW *chat_win, short pair, const char *text) {
         return;
     }
     render_chat_window(chat_win);
-    doupdate();
+    if (ui_input_win) {
+        redraw_input_line(ui_input_win, ui_max_x, ui_input_buf, ui_input_len, ui_input_cursor);
+    } else {
+        doupdate();
+    }
 }
 
 static void append_status(WINDOW *chat_win, const char *fmt, ...) {
@@ -680,7 +725,7 @@ static void handle_window_resize(WINDOW **chat_win, WINDOW **input_win,
         return;
     }
 
-    scrollok(*chat_win, TRUE);
+    scrollok(*chat_win, FALSE);
     keypad(*input_win, TRUE);
     nodelay(*input_win, TRUE);
 
@@ -1062,7 +1107,7 @@ int main(int argc, char *argv[]) {
 
     WINDOW *chat_win = newwin(max_y - 1, max_x, 0, 0);
     WINDOW *input_win = newwin(1, max_x, max_y - 1, 0);
-    scrollok(chat_win, TRUE);
+    scrollok(chat_win, FALSE);
     keypad(input_win, TRUE);
     nodelay(input_win, TRUE);
 
@@ -1073,6 +1118,7 @@ int main(int argc, char *argv[]) {
     int input_len = 0;
     int input_cursor = 0;
     unsigned int pending_high_surrogate = 0;
+    sync_ui_input_state(input_win, max_x, input_buf, input_len, input_cursor);
     redraw_input_line(input_win, max_x, input_buf, input_len, input_cursor);
 
     u_long mode = 1;
@@ -1112,6 +1158,7 @@ int main(int argc, char *argv[]) {
     int line_len = 0;
 
     while (1) {
+        sync_ui_input_state(input_win, max_x, input_buf, input_len, input_cursor);
         int cur_r = 0, cur_c = 0;
         if (is_termresized() || (get_console_rows_cols(&cur_r, &cur_c) && (cur_r != max_y || cur_c != max_x))) {
             handle_window_resize(&chat_win, &input_win, &max_y, &max_x,
@@ -1185,6 +1232,9 @@ int main(int argc, char *argv[]) {
                 int step = get_chat_visible_rows(chat_win) - 1;
                 if (step < 1) step = 1;
                 scroll_chat(chat_win, step);
+                if (input_win) {
+                    touchwin(input_win);
+                }
                 redraw_input_line(input_win, max_x, input_buf, input_len, input_cursor);
                 continue;
             }
@@ -1192,6 +1242,9 @@ int main(int argc, char *argv[]) {
                 int step = get_chat_visible_rows(chat_win) - 1;
                 if (step < 1) step = 1;
                 scroll_chat(chat_win, -step);
+                if (input_win) {
+                    touchwin(input_win);
+                }
                 redraw_input_line(input_win, max_x, input_buf, input_len, input_cursor);
                 continue;
             }
@@ -1289,6 +1342,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    sync_ui_input_state(NULL, max_x, "", 0, 0);
     if (input_win) {
         delwin(input_win);
     }
