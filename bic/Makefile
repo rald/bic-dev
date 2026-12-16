@@ -2,10 +2,10 @@
 
 SERVER ?= irc.libera.chat
 PORT   ?= 6667
-NICK   ?= fria
+NICK   ?= frie
 CHAN   ?= "\#pantasya"
 KEY    ?=
-PASS   ?= FEA-040100nena
+PASS   ?=
 
 PDC_PREFIX ?= C:/projects/pdcurses
 
