@@ -13,6 +13,7 @@
 #define MAX_HISTORY 500
 #define MAX_WRAPPED_LINES 4096
 #define INPUT_BUF_SIZE 1024
+#define MAX_INPUT_HISTORY 200
 
 typedef struct {
     char text[1024];
@@ -23,6 +24,39 @@ typedef struct {
     char text[512];
     short pair;
 } WrappedLine;
+
+typedef struct {
+    char entries[MAX_INPUT_HISTORY][INPUT_BUF_SIZE];
+    int count;
+    int start; /* oldest entry index */
+    int pos;   /* -1 = live/draft input; 0..count-1 = age from newest (0 = newest) */
+    char draft[INPUT_BUF_SIZE];
+    int draft_len;
+} InputHistory;
+
+typedef struct {
+    const char *shortcode;
+    const char *utf8;
+} EmojiShortcode;
+
+static const EmojiShortcode EMOJI_SHORTCODES[] = {
+    { ":smile:",    "\xF0\x9F\x98\x84" }, /* 😄 */
+    { ":grin:",     "\xF0\x9F\x98\x81" }, /* 😁 */
+    { ":joy:",      "\xF0\x9F\x98\x82" }, /* 😂 */
+    { ":wink:",     "\xF0\x9F\x98\x89" }, /* 😉 */
+    { ":heart:",    "\xE2\x9D\xA4\xEF\xB8\x8F" }, /* ❤️ */
+    { ":thumbsup:", "\xF0\x9F\x91\x8D" }, /* 👍 */
+    { ":+1:",       "\xF0\x9F\x91\x8D" }, /* 👍 */
+    { ":wave:",     "\xF0\x9F\x91\x8B" }, /* 👋 */
+    { ":fire:",     "\xF0\x9F\x94\xA5" }, /* 🔥 */
+    { ":rocket:",   "\xF0\x9F\x9A\x80" }, /* 🚀 */
+    { ":sob:",      "\xF0\x9F\x98\xAD" }, /* 😭 */
+    { ":thinking:", "\xF0\x9F\xA4\x94" }, /* 🤔 */
+    { ":check:",    "\xE2\x9C\x85" },     /* ✅ */
+    { ":x:",        "\xE2\x9D\x8C" },     /* ❌ */
+    { ":skull:",    "\xF0\x9F\x92\x80" }, /* 💀 */
+    { ":eyes:",     "\xF0\x9F\x91\x80" }  /* 👀 */
+};
 
 const char *server   = "irc.libera.chat";
 const char *port     = "6667";
@@ -63,7 +97,96 @@ enum {
     PAIR_STATUS = 4
 };
 
-/* ---------------- UTF-8 & Display Width Helpers ---------------- */
+/* ---------------- Input History Helpers ---------------- */
+
+static void input_history_init(InputHistory *ih) {
+    memset(ih, 0, sizeof(*ih));
+    ih->pos = -1;
+}
+
+static const char *input_history_get_by_age(const InputHistory *ih, int age) {
+    if (!ih || age < 0 || age >= ih->count) {
+        return "";
+    }
+    int idx = (ih->start + ih->count - 1 - age) % MAX_INPUT_HISTORY;
+    return ih->entries[idx];
+}
+
+static void input_history_record(InputHistory *ih, const char *line) {
+    if (!ih || !line || line[0] == '\0') {
+        return;
+    }
+    if (ih->count > 0 && strcmp(input_history_get_by_age(ih, 0), line) == 0) {
+        ih->pos = -1;
+        ih->draft[0] = '\0';
+        ih->draft_len = 0;
+        return;
+    }
+
+    int idx = (ih->start + ih->count) % MAX_INPUT_HISTORY;
+    if (ih->count < MAX_INPUT_HISTORY) {
+        ih->count++;
+    } else {
+        ih->start = (ih->start + 1) % MAX_INPUT_HISTORY;
+    }
+    snprintf(ih->entries[idx], sizeof(ih->entries[idx]), "%s", line);
+    ih->pos = -1;
+    ih->draft[0] = '\0';
+    ih->draft_len = 0;
+}
+
+static void apply_text_to_input_buf(const char *src, char *input_buf,
+                                    int *input_len, int *input_cursor) {
+    snprintf(input_buf, INPUT_BUF_SIZE, "%s", src ? src : "");
+    *input_len = (int)strlen(input_buf);
+    *input_cursor = *input_len;
+}
+
+static int input_history_step_up(InputHistory *ih, char *input_buf,
+                                 int *input_len, int *input_cursor) {
+    if (!ih || ih->count <= 0) {
+        return 0;
+    }
+    if (ih->pos == -1) {
+        int copy_len = *input_len;
+        if (copy_len >= INPUT_BUF_SIZE) {
+            copy_len = INPUT_BUF_SIZE - 1;
+        }
+        memcpy(ih->draft, input_buf, (size_t)copy_len);
+        ih->draft[copy_len] = '\0';
+        ih->draft_len = copy_len;
+        ih->pos = 0;
+    } else if (ih->pos + 1 < ih->count) {
+        ih->pos++;
+    } else {
+        return 0;
+    }
+
+    apply_text_to_input_buf(input_history_get_by_age(ih, ih->pos),
+                            input_buf, input_len, input_cursor);
+    return 1;
+}
+
+static int input_history_step_down(InputHistory *ih, char *input_buf,
+                                   int *input_len, int *input_cursor) {
+    if (!ih || ih->pos < 0) {
+        return 0;
+    }
+    ih->pos--;
+    if (ih->pos >= 0) {
+        apply_text_to_input_buf(input_history_get_by_age(ih, ih->pos),
+                                input_buf, input_len, input_cursor);
+    } else {
+        apply_text_to_input_buf(ih->draft, input_buf, input_len, input_cursor);
+        *input_len = ih->draft_len;
+        if (*input_cursor > *input_len) {
+            *input_cursor = *input_len;
+        }
+    }
+    return 1;
+}
+
+/* ---------------- UTF-8, Emoji & Display Width Helpers ---------------- */
 
 static int utf8_decode_one(const char *s, const char *end, unsigned int *out_cp) {
     if (!s || s >= end || (unsigned char)*s == 0) {
@@ -106,7 +229,6 @@ static int utf8_decode_one(const char *s, const char *end, unsigned int *out_cp)
             }
         }
     }
-    /* Invalid byte fallback */
     *out_cp = b0;
     return 1;
 }
@@ -165,33 +287,38 @@ static int codepoint_columns(unsigned int cp) {
     if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) {
         return 0;
     }
-    /* Combining diacritics, variation selectors (e.g. U+FE0E/U+FE0F), ZWJ */
+    /* Combining diacritics, emoji modifiers, variation selectors, ZWJ */
     if ((cp >= 0x0300 && cp <= 0x036F) ||
         (cp >= 0x1AB0 && cp <= 0x1AFF) ||
         (cp >= 0x1DC0 && cp <= 0x1DFF) ||
         (cp >= 0x20D0 && cp <= 0x20FF) ||
         (cp >= 0xFE00 && cp <= 0xFE0F) ||
         (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
         cp == 0x200B || cp == 0x200C || cp == 0x200D) {
         return 0;
     }
 
-    /* CJK, Hangul, Kana, Fullwidth forms, and common Emoji blocks */
-    if ((cp >= 0x1100 && cp <= 0x115F) || /* Hangul Jamo */
-        (cp >= 0x231A && cp <= 0x231B) || /* Watch / Hourglass */
+    /* CJK, Hangul, Kana, Fullwidth forms, and Emoji blocks */
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x231A && cp <= 0x231B) ||
         (cp >= 0x23E9 && cp <= 0x23F3) ||
         (cp >= 0x23F8 && cp <= 0x23FA) ||
-        (cp >= 0x2460 && cp <= 0x24FF) || /* Enclosed alphanumerics */
-        (cp >= 0x25A0 && cp <= 0x27BF) || /* Box/shapes/dingbats/symbols */
-        (cp >= 0x2E80 && cp <= 0x9FFF) || /* CJK Radicals, Kangxi, Hiragana, Katakana, Bopomofo, CJK Unified */
-        (cp >= 0xAC00 && cp <= 0xD7AF) || /* Hangul Syllables */
-        (cp >= 0xF900 && cp <= 0xFAFF) || /* CJK Compatibility Ideographs */
+        (cp >= 0x2460 && cp <= 0x24FF) ||
+        (cp >= 0x25A0 && cp <= 0x27BF) ||
+        (cp >= 0x2934 && cp <= 0x2935) ||
+        (cp >= 0x2B05 && cp <= 0x2B07) ||
+        (cp >= 0x2B1B && cp <= 0x2B1C) ||
+        (cp == 0x2B50 || cp == 0x2B55) ||
+        (cp >= 0x2E80 && cp <= 0x9FFF) ||
+        (cp >= 0xAC00 && cp <= 0xD7AF) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
         (cp >= 0xFE10 && cp <= 0xFE19) ||
-        (cp >= 0xFE30 && cp <= 0xFE6F) || /* CJK Compatibility Forms */
-        (cp >= 0xFF00 && cp <= 0xFF60) || /* Fullwidth ASCII & punctuation */
+        (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
         (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-        (cp >= 0x1F000 && cp <= 0x1FAFF) || /* Mahjong, Domino, Playing cards, Emoji blocks */
-        (cp >= 0x20000 && cp <= 0x3FFFD)) { /* CJK Extension B+ */
+        (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD)) {
         return 2;
     }
 
@@ -226,8 +353,39 @@ static int utf8_prefix_bytes_for_cols(const char *s, int len, int max_cols) {
     return pos;
 }
 
+static void expand_emoji_shortcodes(const char *src, char *dst, size_t dst_size) {
+    if (!src || !dst || dst_size == 0) {
+        return;
+    }
+    size_t out_pos = 0;
+    size_t i = 0;
+    size_t n = strlen(src);
+    size_t num_codes = sizeof(EMOJI_SHORTCODES) / sizeof(EMOJI_SHORTCODES[0]);
+
+    while (i < n && out_pos + 1 < dst_size) {
+        int matched = 0;
+        for (size_t k = 0; k < num_codes; k++) {
+            size_t sc_len = strlen(EMOJI_SHORTCODES[k].shortcode);
+            if (i + sc_len <= n && strncmp(src + i, EMOJI_SHORTCODES[k].shortcode, sc_len) == 0) {
+                const char *em = EMOJI_SHORTCODES[k].utf8;
+                size_t em_len = strlen(em);
+                if (out_pos + em_len < dst_size) {
+                    memcpy(dst + out_pos, em, em_len);
+                    out_pos += em_len;
+                    i += sc_len;
+                    matched = 1;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            dst[out_pos++] = src[i++];
+        }
+    }
+    dst[out_pos] = '\0';
+}
+
 #ifdef PDC_WIDE
-/* Converts a UTF-8 string slice into wchar_t (UTF-16 on Windows) and returns wchar count. */
 static int utf8_to_wide_buf(const char *src, int byte_len, wchar_t *dst, int dst_cap) {
     if (!src || byte_len <= 0 || !dst || dst_cap <= 1) {
         if (dst && dst_cap > 0) {
@@ -829,17 +987,17 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
     }
 
     const char *target_end = strchr(p, ' ');
-    if (!target_end || *p != '#') {
+    if (!target_end) {
         return 0;
     }
 
-    char channel[128];
-    size_t clen = (size_t)(target_end - p);
-    if (clen == 0 || clen >= sizeof(channel)) {
+    char target[128];
+    size_t tlen = (size_t)(target_end - p);
+    if (tlen == 0 || tlen >= sizeof(target)) {
         return 0;
     }
-    memcpy(channel, p, clen);
-    channel[clen] = '\0';
+    memcpy(target, p, tlen);
+    target[tlen] = '\0';
 
     const char *msg = target_end + 1;
     while (*msg == ' ') {
@@ -849,7 +1007,11 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
         msg++;
     }
 
-    snprintf(out, out_size, "%s <%s> %s", channel, sender, msg);
+    if (target[0] == '#') {
+        snprintf(out, out_size, "%s <%s> %s", target, sender, msg);
+    } else {
+        snprintf(out, out_size, "%s <%s> %s", nick, sender, msg);
+    }
     return 1;
 }
 
@@ -878,8 +1040,10 @@ static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
 }
 
 /* Returns 1 if the client should quit, 0 otherwise. */
-static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
+static int handle_user_input(SOCKET sock, WINDOW *chat_win,
+                             InputHistory *ih, const char *input) {
     scroll_offset = 0;
+    input_history_record(ih, input);
 
     if (input[0] == ':') {
         const char *cmd = input + 1;
@@ -901,6 +1065,27 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
                 clearok(curscr, TRUE);
                 touchwin(chat_win);
                 render_chat_window(chat_win);
+            }
+            return 0;
+        }
+
+        if (strncmp(cmd, "e ", 2) == 0) {
+            const char *arg = cmd + 2;
+            while (*arg == ' ') arg++;
+            if (*arg != '\0' && *chan != '\0') {
+                char code_tag[128];
+                snprintf(code_tag, sizeof(code_tag), ":%s:", arg);
+                char expanded[64];
+                expand_emoji_shortcodes(code_tag, expanded, sizeof(expanded));
+                const char *payload = (strcmp(expanded, code_tag) != 0) ? expanded : arg;
+
+                char wire[1040];
+                snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", chan, payload);
+                send_raw_line(sock, wire);
+
+                char line_out[1280];
+                snprintf(line_out, sizeof(line_out), "%s <%s> %s", chan, nick, payload);
+                append_chat_line(chat_win, PAIR_SELF, line_out);
             }
             return 0;
         }
@@ -960,12 +1145,15 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
                 const char *text = space + 1;
                 while (*text == ' ') text++;
                 if (*text != '\0') {
+                    char msg_out[1024];
+                    expand_emoji_shortcodes(text, msg_out, sizeof(msg_out));
+
                     char wire[1040];
-                    snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", dest, text);
+                    snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", dest, msg_out);
                     send_raw_line(sock, wire);
 
-                    char line_out[1024];
-                    snprintf(line_out, sizeof(line_out), "%s -> %s: %s", nick, dest, text);
+                    char line_out[1280];
+                    snprintf(line_out, sizeof(line_out), "%s -> %s: %s", nick, dest, msg_out);
                     append_chat_line(chat_win, PAIR_SELF, line_out);
                 }
             }
@@ -999,8 +1187,10 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
             const char *arg = cmd + 2;
             while (*arg == ' ') arg++;
             if (*arg != '\0' && *chan != '\0') {
+                char topic_out[1024];
+                expand_emoji_shortcodes(arg, topic_out, sizeof(topic_out));
                 char wire[1040];
-                snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, arg);
+                snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, topic_out);
                 send_raw_line(sock, wire);
             }
             return 0;
@@ -1020,12 +1210,15 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
     }
 
     if (*chan != '\0') {
+        char msg_out[1024];
+        expand_emoji_shortcodes(input, msg_out, sizeof(msg_out));
+
         char wire[1040];
-        snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", chan, input);
+        snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", chan, msg_out);
         send_raw_line(sock, wire);
 
         char line_out[1280];
-        snprintf(line_out, sizeof(line_out), "%s <%s> %s", chan, nick, input);
+        snprintf(line_out, sizeof(line_out), "%s <%s> %s", chan, nick, msg_out);
         append_chat_line(chat_win, PAIR_SELF, line_out);
     } else {
         append_status(chat_win, "[No active target; use :j #channel or :s target]");
@@ -1126,6 +1319,8 @@ int main(int argc, char *argv[]) {
     int input_len = 0;
     int input_cursor = 0;
     unsigned int pending_high_surrogate = 0;
+    InputHistory input_hist;
+    input_history_init(&input_hist);
     sync_ui_input_state(input_win, max_x, input_buf, input_len, input_cursor);
     redraw_input_line(input_win, max_x, input_buf, input_len, input_cursor);
 
@@ -1261,7 +1456,7 @@ int main(int argc, char *argv[]) {
             if (!is_key && (ch == '\n' || ch == '\r')) {
                 pending_high_surrogate = 0;
                 if (input_len > 0) {
-                    int should_quit = handle_user_input(sock, chat_win, input_buf);
+                    int should_quit = handle_user_input(sock, chat_win, &input_hist, input_buf);
                     input_len = 0;
                     input_cursor = 0;
                     input_buf[0] = '\0';
@@ -1270,6 +1465,14 @@ int main(int argc, char *argv[]) {
                     }
                 }
                 dirty = 1;
+            } else if (is_key && ch == KEY_UP) {
+                if (input_history_step_up(&input_hist, input_buf, &input_len, &input_cursor)) {
+                    dirty = 1;
+                }
+            } else if (is_key && ch == KEY_DOWN) {
+                if (input_history_step_down(&input_hist, input_buf, &input_len, &input_cursor)) {
+                    dirty = 1;
+                }
             } else if (is_key && ch == KEY_LEFT) {
                 if (input_cursor > 0) {
                     input_cursor = utf8_prev_index(input_buf, input_cursor);
@@ -1298,6 +1501,7 @@ int main(int argc, char *argv[]) {
                             &input_buf[next_pos],
                             (size_t)(input_len - next_pos + 1));
                     input_len -= del_len;
+                    input_hist.pos = -1;
                     dirty = 1;
                 }
             } else if ((!is_key && (ch == 127 || ch == 8)) || (is_key && ch == KEY_BACKSPACE)) {
@@ -1309,6 +1513,7 @@ int main(int argc, char *argv[]) {
                             (size_t)(input_len - input_cursor + 1));
                     input_cursor = prev_pos;
                     input_len -= del_len;
+                    input_hist.pos = -1;
                     dirty = 1;
                 }
             } else if (!is_key && ch >= 32) {
@@ -1339,6 +1544,7 @@ int main(int argc, char *argv[]) {
                         memcpy(&input_buf[input_cursor], enc, (size_t)enc_len);
                         input_cursor += enc_len;
                         input_len += enc_len;
+                        input_hist.pos = -1;
                         dirty = 1;
                     }
                 }
