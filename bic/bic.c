@@ -1008,9 +1008,9 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
     }
 
     if (target[0] == '#') {
-        snprintf(out, out_size, "%s <%s> %s", target, sender, msg);
+        snprintf(out, out_size, "--> %s <%s> %s", target, sender, msg);
     } else {
-        snprintf(out, out_size, "%s <%s> %s", nick, sender, msg);
+        snprintf(out, out_size, "--> %s <%s> %s", nick, sender, msg);
     }
     return 1;
 }
@@ -1028,6 +1028,9 @@ static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
     const char *display = line;
     if (try_format_privmsg(line, formatted, sizeof(formatted))) {
         display = formatted;
+    } else {
+        snprintf(formatted, sizeof(formatted), "--> %s", line);
+        display = formatted;
     }
 
     append_chat_line(chat_win, PAIR_CHAT, display);
@@ -1036,6 +1039,9 @@ static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
         char pong[1040];
         snprintf(pong, sizeof(pong), "PONG %s", line + 5);
         send_raw_line(sock, pong);
+        char pong_out[1060];
+        snprintf(pong_out, sizeof(pong_out), "<-- %s", pong);
+        append_chat_line(chat_win, PAIR_SELF, pong_out);
     }
 }
 
@@ -1084,7 +1090,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                 send_raw_line(sock, wire);
 
                 char line_out[1280];
-                snprintf(line_out, sizeof(line_out), "%s <%s> %s", chan, nick, payload);
+                snprintf(line_out, sizeof(line_out), "<-- %s <%s> %s", chan, nick, payload);
                 append_chat_line(chat_win, PAIR_SELF, line_out);
             }
             return 0;
@@ -1153,7 +1159,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                     send_raw_line(sock, wire);
 
                     char line_out[1280];
-                    snprintf(line_out, sizeof(line_out), "%s -> %s: %s", nick, dest, msg_out);
+                    snprintf(line_out, sizeof(line_out), "<-- %s -> %s: %s", nick, dest, msg_out);
                     append_chat_line(chat_win, PAIR_SELF, line_out);
                 }
             }
@@ -1192,6 +1198,9 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                 char wire[1040];
                 snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, topic_out);
                 send_raw_line(sock, wire);
+                char line_out[1280];
+                snprintf(line_out, sizeof(line_out), "<-- %s", wire);
+                append_chat_line(chat_win, PAIR_SELF, line_out);
             }
             return 0;
         }
@@ -1206,6 +1215,9 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
         }
 
         send_raw_line(sock, cmd);
+        char raw_out[1060];
+        snprintf(raw_out, sizeof(raw_out), "<-- %s", cmd);
+        append_chat_line(chat_win, PAIR_SELF, raw_out);
         return 0;
     }
 
@@ -1218,7 +1230,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
         send_raw_line(sock, wire);
 
         char line_out[1280];
-        snprintf(line_out, sizeof(line_out), "%s <%s> %s", chan, nick, msg_out);
+        snprintf(line_out, sizeof(line_out), "<-- %s <%s> %s", chan, nick, msg_out);
         append_chat_line(chat_win, PAIR_SELF, line_out);
     } else {
         append_status(chat_win, "[No active target; use :j #channel or :s target]");
