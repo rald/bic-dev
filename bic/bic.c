@@ -14,6 +14,9 @@
 #define MAX_WRAPPED_LINES 4096
 #define INPUT_BUF_SIZE 1024
 #define MAX_INPUT_HISTORY 200
+#define SEND_BUF_SIZE 16384
+#define IRC_MAX_LINE 512
+#define IRC_MAX_PAYLOAD (IRC_MAX_LINE - 2)
 
 typedef struct {
     char text[1024];
@@ -33,6 +36,11 @@ typedef struct {
     char draft[INPUT_BUF_SIZE];
     int draft_len;
 } InputHistory;
+
+typedef struct {
+    char buf[SEND_BUF_SIZE];
+    int len; /* unsent bytes currently buffered at buf[0..len-1] */
+} SendQueue;
 
 typedef struct {
     const char *shortcode;
@@ -74,6 +82,8 @@ static int scroll_offset = 0; /* 0 = live bottom; >0 = visual rows scrolled up *
 
 static WrappedLine wrapped_buf[MAX_WRAPPED_LINES];
 static int wrapped_count = 0;
+
+static SendQueue send_q;
 
 static WINDOW *ui_input_win = NULL;
 static int ui_max_x = 80;
@@ -280,6 +290,25 @@ static int utf8_next_index(const char *buf, int len, int pos) {
     unsigned int cp = 0;
     int step = utf8_decode_one(buf + pos, buf + len, &cp);
     return (pos + step <= len) ? (pos + step) : len;
+}
+
+static int utf8_floor_boundary(const char *s, int len, int desired) {
+    if (!s || len <= 0 || desired <= 0) {
+        return 0;
+    }
+    if (desired >= len) {
+        return len;
+    }
+    int pos = desired;
+    while (pos > 0 && (((unsigned char)s[pos] & 0xC0) == 0x80)) {
+        pos--;
+    }
+    unsigned int cp = 0;
+    int step = utf8_decode_one(s + pos, s + len, &cp);
+    if (pos + step > desired && pos > 0) {
+        pos = utf8_prev_index(s, pos);
+    }
+    return (pos > 0) ? pos : 1;
 }
 
 /* Returns terminal column width: 0 for zero-width/modifiers, 2 for CJK/emoji, 1 otherwise. */
@@ -819,10 +848,44 @@ static void append_chat_line(WINDOW *chat_win, short pair, const char *text) {
     char clean[1024];
     size_t j = 0;
     if (text) {
-        for (size_t i = 0; text[i] != '\0' && j < sizeof(clean) - 1; i++) {
-            if (text[i] != '\r' && text[i] != '\n') {
-                clean[j++] = text[i];
+        for (size_t i = 0; text[i] != '\0' && j < sizeof(clean) - 1; ) {
+            unsigned char c = (unsigned char)text[i];
+
+            /* Strip mIRC color codes: 0x03 followed by up to 2 digits and optional ,2 digits */
+            if (c == 0x03) {
+                i++;
+                int fg = 0;
+                while (fg < 2 && text[i] >= '0' && text[i] <= '9') {
+                    i++;
+                    fg++;
+                }
+                if (fg > 0 && text[i] == ',' && text[i + 1] >= '0' && text[i + 1] <= '9') {
+                    i++; /* skip ',' */
+                    int bg = 0;
+                    while (bg < 2 && text[i] >= '0' && text[i] <= '9') {
+                        i++;
+                        bg++;
+                    }
+                }
+                continue;
             }
+
+            /* Convert tabs to a single space */
+            if (c == '\t') {
+                clean[j++] = ' ';
+                i++;
+                continue;
+            }
+
+            /* Strip all other C0 control characters (including ^B/0x02, ^_/0x1F, ^V/0x16, ^O/0x0F, CR, LF) and DEL (0x7F) */
+            if (c < 0x20 || c == 0x7F) {
+                i++;
+                continue;
+            }
+
+            /* Preserve printable ASCII and UTF-8 bytes */
+            clean[j++] = (char)c;
+            i++;
         }
     }
     clean[j] = '\0';
@@ -903,23 +966,73 @@ static void handle_window_resize(WINDOW **chat_win, WINDOW **input_win,
     redraw_input_line(*input_win, *max_x, input_buf, input_len, input_cursor);
 }
 
-static void send_raw_line(SOCKET sock, const char *line) {
+/* ---------------- Partial Send & Receive Helpers ---------------- */
+
+/* Returns 1 if flushed (or empty), 0 if would block / still pending, -1 on fatal error. */
+static int flush_send_queue(SOCKET sock, WINDOW *chat_win) {
+    while (send_q.len > 0) {
+        int sent = send(sock, send_q.buf, send_q.len, 0);
+        if (sent > 0) {
+            if (sent < send_q.len) {
+                memmove(send_q.buf, send_q.buf + sent, (size_t)(send_q.len - sent));
+            }
+            send_q.len -= sent;
+        } else if (sent == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINTR) {
+                return 0;
+            }
+            append_status(chat_win, "[send() failed: %d]", err);
+            return -1;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Appends raw bytes to send_q and attempts an immediate partial/full flush. */
+static int enqueue_and_flush(SOCKET sock, WINDOW *chat_win, const char *data, int len) {
+    if (!data || len <= 0) {
+        return 1;
+    }
+    if (send_q.len + len > (int)sizeof(send_q.buf)) {
+        if (flush_send_queue(sock, chat_win) < 0) {
+            return -1;
+        }
+        int avail = (int)sizeof(send_q.buf) - send_q.len;
+        if (avail <= 0) {
+            append_status(chat_win, "[Send buffer full; dropping outbound chunk]");
+            return -1;
+        }
+        if (len > avail) {
+            len = avail;
+        }
+    }
+
+    memcpy(send_q.buf + send_q.len, data, (size_t)len);
+    send_q.len += len;
+
+    return flush_send_queue(sock, chat_win);
+}
+
+static void send_raw_line(SOCKET sock, WINDOW *chat_win, const char *line) {
     if (!line) {
         return;
     }
-    char sanitized[1024];
+    char sanitized[IRC_MAX_PAYLOAD + 1];
     size_t j = 0;
-    for (size_t i = 0; line[i] != '\0' && j < sizeof(sanitized) - 1; i++) {
+    for (size_t i = 0; line[i] != '\0' && j < IRC_MAX_PAYLOAD; i++) {
         if (line[i] != '\r' && line[i] != '\n') {
             sanitized[j++] = line[i];
         }
     }
     sanitized[j] = '\0';
 
-    char wire[1040];
+    char wire[IRC_MAX_LINE + 1];
     int n = snprintf(wire, sizeof(wire), "%s\r\n", sanitized);
     if (n > 0 && n < (int)sizeof(wire)) {
-        send(sock, wire, n, 0);
+        enqueue_and_flush(sock, chat_win, wire, n);
     }
 }
 
@@ -1038,10 +1151,75 @@ static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
     if (strncmp(line, "PING ", 5) == 0) {
         char pong[1040];
         snprintf(pong, sizeof(pong), "PONG %s", line + 5);
-        send_raw_line(sock, pong);
+        send_raw_line(sock, chat_win, pong);
         char pong_out[1060];
         snprintf(pong_out, sizeof(pong_out), "<-- %s", pong);
         append_chat_line(chat_win, PAIR_SELF, pong_out);
+    }
+}
+
+static void send_privmsg_chunked(SOCKET sock, WINDOW *chat_win,
+                                 const char *target, const char *text,
+                                 int log_as_direct_pm) {
+    if (!target || target[0] == '\0' || !text || text[0] == '\0') {
+        return;
+    }
+
+    int prefix_len = (int)strlen("PRIVMSG ") + (int)strlen(target) + (int)strlen(" :");
+    int max_msg_bytes = IRC_MAX_PAYLOAD - prefix_len;
+    if (max_msg_bytes < 1) {
+        append_status(chat_win, "[Target name too long to send PRIVMSG]");
+        return;
+    }
+
+    int total = (int)strlen(text);
+    int pos = 0;
+
+    while (pos < total) {
+        int rem = total - pos;
+        int chunk_len = rem;
+
+        if (rem > max_msg_bytes) {
+            int cut = utf8_floor_boundary(text + pos, rem, max_msg_bytes);
+            int last_space = -1;
+            for (int i = cut - 1; i > 0; i--) {
+                if (text[pos + i] == ' ') {
+                    last_space = i;
+                    break;
+                }
+            }
+            if (last_space > 0) {
+                chunk_len = last_space;
+            } else {
+                chunk_len = cut;
+            }
+        }
+
+        char part[IRC_MAX_PAYLOAD + 1];
+        if (chunk_len >= (int)sizeof(part)) {
+            chunk_len = (int)sizeof(part) - 1;
+        }
+        memcpy(part, text + pos, (size_t)chunk_len);
+        part[chunk_len] = '\0';
+
+        char wire[IRC_MAX_PAYLOAD + 1];
+        int wlen = snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", target, part);
+        if (wlen > 0 && wlen < (int)sizeof(wire)) {
+            send_raw_line(sock, chat_win, wire);
+        }
+
+        char line_out[1280];
+        if (log_as_direct_pm) {
+            snprintf(line_out, sizeof(line_out), "<-- %s -> %s: %s", nick, target, part);
+        } else {
+            snprintf(line_out, sizeof(line_out), "<-- %s <%s> %s", chan, nick, part);
+        }
+        append_chat_line(chat_win, PAIR_SELF, line_out);
+
+        pos += chunk_len;
+        while (pos < total && text[pos] == ' ') {
+            pos++;
+        }
     }
 }
 
@@ -1084,14 +1262,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                 char expanded[64];
                 expand_emoji_shortcodes(code_tag, expanded, sizeof(expanded));
                 const char *payload = (strcmp(expanded, code_tag) != 0) ? expanded : arg;
-
-                char wire[1040];
-                snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", chan, payload);
-                send_raw_line(sock, wire);
-
-                char line_out[1280];
-                snprintf(line_out, sizeof(line_out), "<-- %s <%s> %s", chan, nick, payload);
-                append_chat_line(chat_win, PAIR_SELF, line_out);
+                send_privmsg_chunked(sock, chat_win, chan, payload, 0);
             }
             return 0;
         }
@@ -1102,7 +1273,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             if (*arg != '\0') {
                 char wire[256];
                 snprintf(wire, sizeof(wire), "JOIN %s", arg);
-                send_raw_line(sock, wire);
+                send_raw_line(sock, chat_win, wire);
 
                 char target_only[128];
                 const char *sp = strchr(arg, ' ');
@@ -1129,7 +1300,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             if (*part_target != '\0') {
                 char wire[256];
                 snprintf(wire, sizeof(wire), "PART %s", part_target);
-                send_raw_line(sock, wire);
+                send_raw_line(sock, chat_win, wire);
                 append_status(chat_win, "[Left %s]", part_target);
             }
             return 0;
@@ -1153,14 +1324,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                 if (*text != '\0') {
                     char msg_out[1024];
                     expand_emoji_shortcodes(text, msg_out, sizeof(msg_out));
-
-                    char wire[1040];
-                    snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", dest, msg_out);
-                    send_raw_line(sock, wire);
-
-                    char line_out[1280];
-                    snprintf(line_out, sizeof(line_out), "<-- %s -> %s: %s", nick, dest, msg_out);
-                    append_chat_line(chat_win, PAIR_SELF, line_out);
+                    send_privmsg_chunked(sock, chat_win, dest, msg_out, 1);
                 }
             }
             return 0;
@@ -1182,7 +1346,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             if (*arg != '\0') {
                 char wire[128];
                 snprintf(wire, sizeof(wire), "NICK %s", arg);
-                send_raw_line(sock, wire);
+                send_raw_line(sock, chat_win, wire);
                 set_nick(arg);
                 append_status(chat_win, "[Nickname set to %s]", nick);
             }
@@ -1197,7 +1361,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                 expand_emoji_shortcodes(arg, topic_out, sizeof(topic_out));
                 char wire[1040];
                 snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, topic_out);
-                send_raw_line(sock, wire);
+                send_raw_line(sock, chat_win, wire);
                 char line_out[1280];
                 snprintf(line_out, sizeof(line_out), "<-- %s", wire);
                 append_chat_line(chat_win, PAIR_SELF, line_out);
@@ -1210,11 +1374,12 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             while (*reason == ' ') reason++;
             char wire[320];
             snprintf(wire, sizeof(wire), "QUIT :%s", *reason ? reason : "Leaving");
-            send_raw_line(sock, wire);
+            send_raw_line(sock, chat_win, wire);
+            flush_send_queue(sock, chat_win);
             return 1;
         }
 
-        send_raw_line(sock, cmd);
+        send_raw_line(sock, chat_win, cmd);
         char raw_out[1060];
         snprintf(raw_out, sizeof(raw_out), "<-- %s", cmd);
         append_chat_line(chat_win, PAIR_SELF, raw_out);
@@ -1224,14 +1389,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
     if (*chan != '\0') {
         char msg_out[1024];
         expand_emoji_shortcodes(input, msg_out, sizeof(msg_out));
-
-        char wire[1040];
-        snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", chan, msg_out);
-        send_raw_line(sock, wire);
-
-        char line_out[1280];
-        snprintf(line_out, sizeof(line_out), "<-- %s <%s> %s", chan, nick, msg_out);
-        append_chat_line(chat_win, PAIR_SELF, line_out);
+        send_privmsg_chunked(sock, chat_win, chan, msg_out, 0);
     } else {
         append_status(chat_win, "[No active target; use :j #channel or :s target]");
     }
@@ -1333,6 +1491,7 @@ int main(int argc, char *argv[]) {
     unsigned int pending_high_surrogate = 0;
     InputHistory input_hist;
     input_history_init(&input_hist);
+    memset(&send_q, 0, sizeof(send_q));
     sync_ui_input_state(input_win, max_x, input_buf, input_len, input_cursor);
     redraw_input_line(input_win, max_x, input_buf, input_len, input_cursor);
 
@@ -1365,11 +1524,11 @@ int main(int argc, char *argv[]) {
         );
     }
     if (pos > 0 && pos < (int)sizeof(init_msgs)) {
-        send(sock, init_msgs, pos, 0);
+        enqueue_and_flush(sock, chat_win, init_msgs, pos);
     }
 
     char recv_buf[512];
-    char line_buf[1024] = {0};
+    char line_buf[IRC_MAX_LINE + 1] = {0};
     int line_len = 0;
 
     while (1) {
@@ -1381,49 +1540,60 @@ int main(int argc, char *argv[]) {
         }
 
         fd_set readfds;
+        fd_set writefds;
         FD_ZERO(&readfds);
+        FD_ZERO(&writefds);
         FD_SET(sock, &readfds);
+        if (send_q.len > 0) {
+            FD_SET(sock, &writefds);
+        }
 
         struct timeval tv;
         tv.tv_sec = 0;
         tv.tv_usec = 10000;
 
-        int ready = select(0, &readfds, NULL, NULL, &tv);
+        int ready = select(0, &readfds, (send_q.len > 0) ? &writefds : NULL, NULL, &tv);
         if (ready == SOCKET_ERROR) {
             int err = WSAGetLastError();
             if (err != WSAEINTR) {
                 append_status(chat_win, "[select() failed: %d]", err);
                 break;
             }
-        } else if (ready > 0 && FD_ISSET(sock, &readfds)) {
-            int bytes = recv(sock, recv_buf, sizeof(recv_buf) - 1, 0);
-            if (bytes > 0) {
-                for (int i = 0; i < bytes; i++) {
-                    char c = recv_buf[i];
-                    if (c == '\n') {
-                        if (line_len > 0 && line_buf[line_len - 1] == '\r') {
-                            line_len--;
-                        }
-                        line_buf[line_len] = '\0';
-                        handle_irc_line(sock, chat_win, line_buf);
-                        line_len = 0;
-                    } else if (line_len < (int)sizeof(line_buf) - 1) {
-                        line_buf[line_len++] = c;
-                    } else {
-                        if (line_len > 0 && line_buf[line_len - 1] == '\r') {
-                            line_len--;
-                        }
-                        line_buf[line_len] = '\0';
-                        handle_irc_line(sock, chat_win, line_buf);
-                        line_len = 0;
-                        if (c != '\n') {
+        } else {
+            if (send_q.len > 0 && FD_ISSET(sock, &writefds)) {
+                if (flush_send_queue(sock, chat_win) < 0) {
+                    break;
+                }
+            }
+
+            if (FD_ISSET(sock, &readfds)) {
+                int bytes = recv(sock, recv_buf, sizeof(recv_buf) - 1, 0);
+                if (bytes > 0) {
+                    for (int i = 0; i < bytes; i++) {
+                        char c = recv_buf[i];
+                        if (c == '\n') {
+                            if (line_len > 0 && line_buf[line_len - 1] == '\r') {
+                                line_len--;
+                            }
+                            line_buf[line_len] = '\0';
+                            handle_irc_line(sock, chat_win, line_buf);
+                            line_len = 0;
+                        } else {
+                            if (line_len >= IRC_MAX_LINE) {
+                                if (line_len > 0 && line_buf[line_len - 1] == '\r') {
+                                    line_len--;
+                                }
+                                line_buf[line_len] = '\0';
+                                handle_irc_line(sock, chat_win, line_buf);
+                                line_len = 0;
+                            }
                             line_buf[line_len++] = c;
                         }
                     }
+                } else if (bytes == 0 || (bytes == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)) {
+                    append_status(chat_win, "[Disconnected from server]");
+                    break;
                 }
-            } else if (bytes == 0 || (bytes == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)) {
-                append_status(chat_win, "[Disconnected from server]");
-                break;
             }
         }
 
@@ -1570,12 +1740,32 @@ int main(int argc, char *argv[]) {
 
     sync_ui_input_state(NULL, max_x, "", 0, 0);
     if (input_win) {
+        werase(input_win);
+        wrefresh(input_win);
         delwin(input_win);
     }
     if (chat_win) {
+        werase(chat_win);
+        wrefresh(chat_win);
         delwin(chat_win);
     }
+    clear();
+    refresh();
     endwin();
+
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut != INVALID_HANDLE_VALUE && hOut != NULL) {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(hOut, &csbi)) {
+            DWORD cells = (DWORD)csbi.dwSize.X * (DWORD)csbi.dwSize.Y;
+            DWORD written = 0;
+            COORD origin = { 0, 0 };
+            FillConsoleOutputCharacterA(hOut, ' ', cells, origin, &written);
+            FillConsoleOutputAttribute(hOut, csbi.wAttributes, cells, origin, &written);
+            SetConsoleCursorPosition(hOut, origin);
+        }
+    }
+
     closesocket(sock);
     WSACleanup();
     return 0;

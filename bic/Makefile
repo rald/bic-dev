@@ -1,6 +1,6 @@
 .PHONY: all run clean
 
-SERVER ?= irc.undernet.org
+SERVER ?= irc.libera.chat
 PORT   ?= 6667
 NICK   ?= frie
 CHAN   ?= "\#pantasya"
