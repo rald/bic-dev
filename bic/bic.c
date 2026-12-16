@@ -42,30 +42,6 @@ typedef struct {
     int len; /* unsent bytes currently buffered at buf[0..len-1] */
 } SendQueue;
 
-typedef struct {
-    const char *shortcode;
-    const char *utf8;
-} EmojiShortcode;
-
-static const EmojiShortcode EMOJI_SHORTCODES[] = {
-    { ":smile:",    "\xF0\x9F\x98\x84" }, /* 😄 */
-    { ":grin:",     "\xF0\x9F\x98\x81" }, /* 😁 */
-    { ":joy:",      "\xF0\x9F\x98\x82" }, /* 😂 */
-    { ":wink:",     "\xF0\x9F\x98\x89" }, /* 😉 */
-    { ":heart:",    "\xE2\x9D\xA4\xEF\xB8\x8F" }, /* ❤️ */
-    { ":thumbsup:", "\xF0\x9F\x91\x8D" }, /* 👍 */
-    { ":+1:",       "\xF0\x9F\x91\x8D" }, /* 👍 */
-    { ":wave:",     "\xF0\x9F\x91\x8B" }, /* 👋 */
-    { ":fire:",     "\xF0\x9F\x94\xA5" }, /* 🔥 */
-    { ":rocket:",   "\xF0\x9F\x9A\x80" }, /* 🚀 */
-    { ":sob:",      "\xF0\x9F\x98\xAD" }, /* 😭 */
-    { ":thinking:", "\xF0\x9F\xA4\x94" }, /* 🤔 */
-    { ":check:",    "\xE2\x9C\x85" },     /* ✅ */
-    { ":x:",        "\xE2\x9D\x8C" },     /* ❌ */
-    { ":skull:",    "\xF0\x9F\x92\x80" }, /* 💀 */
-    { ":eyes:",     "\xF0\x9F\x91\x80" }  /* 👀 */
-};
-
 const char *server   = "irc.libera.chat";
 const char *port     = "6667";
 char nick_buf[32]    = "bic-user-0000";
@@ -196,7 +172,7 @@ static int input_history_step_down(InputHistory *ih, char *input_buf,
     return 1;
 }
 
-/* ---------------- UTF-8, Emoji & Display Width Helpers ---------------- */
+/* ---------------- UTF-8 & Display Width Helpers ---------------- */
 
 static int utf8_decode_one(const char *s, const char *end, unsigned int *out_cp) {
     if (!s || s >= end || (unsigned char)*s == 0) {
@@ -380,38 +356,6 @@ static int utf8_prefix_bytes_for_cols(const char *s, int len, int max_cols) {
         pos += step;
     }
     return pos;
-}
-
-static void expand_emoji_shortcodes(const char *src, char *dst, size_t dst_size) {
-    if (!src || !dst || dst_size == 0) {
-        return;
-    }
-    size_t out_pos = 0;
-    size_t i = 0;
-    size_t n = strlen(src);
-    size_t num_codes = sizeof(EMOJI_SHORTCODES) / sizeof(EMOJI_SHORTCODES[0]);
-
-    while (i < n && out_pos + 1 < dst_size) {
-        int matched = 0;
-        for (size_t k = 0; k < num_codes; k++) {
-            size_t sc_len = strlen(EMOJI_SHORTCODES[k].shortcode);
-            if (i + sc_len <= n && strncmp(src + i, EMOJI_SHORTCODES[k].shortcode, sc_len) == 0) {
-                const char *em = EMOJI_SHORTCODES[k].utf8;
-                size_t em_len = strlen(em);
-                if (out_pos + em_len < dst_size) {
-                    memcpy(dst + out_pos, em, em_len);
-                    out_pos += em_len;
-                    i += sc_len;
-                    matched = 1;
-                    break;
-                }
-            }
-        }
-        if (!matched) {
-            dst[out_pos++] = src[i++];
-        }
-    }
-    dst[out_pos] = '\0';
 }
 
 #ifdef PDC_WIDE
@@ -1257,12 +1201,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             const char *arg = cmd + 2;
             while (*arg == ' ') arg++;
             if (*arg != '\0' && *chan != '\0') {
-                char code_tag[128];
-                snprintf(code_tag, sizeof(code_tag), ":%s:", arg);
-                char expanded[64];
-                expand_emoji_shortcodes(code_tag, expanded, sizeof(expanded));
-                const char *payload = (strcmp(expanded, code_tag) != 0) ? expanded : arg;
-                send_privmsg_chunked(sock, chat_win, chan, payload, 0);
+                send_privmsg_chunked(sock, chat_win, chan, arg, 0);
             }
             return 0;
         }
@@ -1322,9 +1261,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                 const char *text = space + 1;
                 while (*text == ' ') text++;
                 if (*text != '\0') {
-                    char msg_out[1024];
-                    expand_emoji_shortcodes(text, msg_out, sizeof(msg_out));
-                    send_privmsg_chunked(sock, chat_win, dest, msg_out, 1);
+                    send_privmsg_chunked(sock, chat_win, dest, text, 1);
                 }
             }
             return 0;
@@ -1357,10 +1294,8 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             const char *arg = cmd + 2;
             while (*arg == ' ') arg++;
             if (*arg != '\0' && *chan != '\0') {
-                char topic_out[1024];
-                expand_emoji_shortcodes(arg, topic_out, sizeof(topic_out));
                 char wire[1040];
-                snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, topic_out);
+                snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, arg);
                 send_raw_line(sock, chat_win, wire);
                 char line_out[1280];
                 snprintf(line_out, sizeof(line_out), "<-- %s", wire);
@@ -1387,9 +1322,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
     }
 
     if (*chan != '\0') {
-        char msg_out[1024];
-        expand_emoji_shortcodes(input, msg_out, sizeof(msg_out));
-        send_privmsg_chunked(sock, chat_win, chan, msg_out, 0);
+        send_privmsg_chunked(sock, chat_win, chan, input, 0);
     } else {
         append_status(chat_win, "[No active target; use :j #channel or :s target]");
     }
