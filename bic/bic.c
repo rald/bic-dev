@@ -1024,8 +1024,8 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
         snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", chan, input);
         send_raw_line(sock, wire);
 
-        char line_out[1024];
-        snprintf(line_out, sizeof(line_out), "%s: %s", nick, input);
+        char line_out[1280];
+        snprintf(line_out, sizeof(line_out), "%s <%s> %s", chan, nick, input);
         append_chat_line(chat_win, PAIR_SELF, line_out);
     } else {
         append_status(chat_win, "[No active target; use :j #channel or :s target]");
