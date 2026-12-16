@@ -30,6 +30,8 @@ char nick_buf[32]    = "bic-user-0000";
 const char *nick     = nick_buf;
 char target_buf[128] = "#pantasya";
 const char *chan     = target_buf;
+const char *chan_key = NULL;
+const char *pass     = NULL;
 
 static ChatEntry history_buf[MAX_HISTORY];
 static int history_count = 0;
@@ -470,7 +472,7 @@ static void render_chat_window(WINDOW *chat_win) {
 
     if (scroll_offset > 0 && wy > 1) {
         char bar[128];
-        snprintf(bar, sizeof(bar), "[Scrolled up %d | PgUp/PgDn/Wheel]", scroll_offset);
+        snprintf(bar, sizeof(bar), "[Scrolled up %d | PgUp/PgDn]", scroll_offset);
         if (has_colors()) {
             wattron(chat_win, COLOR_PAIR(PAIR_STATUS));
         }
@@ -503,59 +505,20 @@ static void scroll_chat(WINDOW *chat_win, int delta_lines) {
     }
 }
 
-/* Consumes Win32 MOUSE_WHEELED events so PDCurses does not drop or misread them.
- * Returns 1 if the chat view scrolled, 0 otherwise. */
-static int poll_win32_mouse_wheel(WINDOW *chat_win) {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    if (hIn == INVALID_HANDLE_VALUE || hIn == NULL) {
-        return 0;
-    }
-
-    int scrolled = 0;
-    while (1) {
-        DWORD count = 0;
-        if (!GetNumberOfConsoleInputEvents(hIn, &count) || count == 0) {
-            break;
-        }
-
-        INPUT_RECORD rec;
-        DWORD peeked = 0;
-        if (!PeekConsoleInput(hIn, &rec, 1, &peeked) || peeked == 0) {
-            break;
-        }
-
-        if (rec.EventType == MOUSE_EVENT &&
-            (rec.Event.MouseEvent.dwEventFlags & MOUSE_WHEELED)) {
-            DWORD read_cnt = 0;
-            ReadConsoleInput(hIn, &rec, 1, &read_cnt);
-            SHORT delta = (SHORT)HIWORD(rec.Event.MouseEvent.dwButtonState);
-            if (delta != 0) {
-                int notches = delta / WHEEL_DELTA;
-                if (notches == 0) {
-                    notches = (delta > 0) ? 1 : -1;
-                }
-                scroll_chat(chat_win, notches * 3);
-                scrolled = 1;
-            }
-        } else {
-            break;
-        }
-    }
-    return scrolled;
-}
-
 static void generate_default_nick(char *buf, size_t size) {
     unsigned int hex4 = (unsigned int)(rand() & 0xFFFF);
     snprintf(buf, size, "bic-user-%04X", hex4);
 }
 
 static void print_usage(const char *prog) {
-    printf("Usage: %s [-s server] [-p port] [-n nick] [-c channel] [-h]\n", prog);
-    printf("  -s <server>   IRC server host (default: irc.libera.chat)\n");
-    printf("  -p <port>     IRC server port (default: 6667)\n");
-    printf("  -n <nick>     Nickname (default: bic-user-XXXX random 4-digit hex)\n");
-    printf("  -c <channel>  Channel to join (default: #pantasya)\n");
-    printf("  -h, --help    Show this help message\n");
+    printf("Usage: %s [-s server] [-p port] [-n nick] [-c channel] [-k key] [-P password] [-h]\n", prog);
+    printf("  -s <server>    IRC server host (default: irc.libera.chat)\n");
+    printf("  -p <port>      IRC server port (default: 6667)\n");
+    printf("  -n <nick>      Nickname (default: bic-user-XXXX random 4-digit hex)\n");
+    printf("  -c <channel>   Channel to join (default: #pantasya)\n");
+    printf("  -k <key>       Channel key for joining password-protected channels\n");
+    printf("  -P <password>  Server connection password (PASS)\n");
+    printf("  -h, --help     Show this help message\n");
 }
 
 static void init_ui_colors(WINDOW *chat_win, WINDOW *input_win) {
@@ -665,41 +628,13 @@ static void append_chat_line(WINDOW *chat_win, short pair, const char *text) {
     }
     clean[j] = '\0';
 
-    int before_wrapped = wrapped_count;
     record_history(pair, clean, chat_win);
-    int added_wrapped = wrapped_count - before_wrapped;
-    if (added_wrapped < 1) {
-        added_wrapped = 1;
-    }
 
     if (!chat_win) {
         return;
     }
-    if (scroll_offset == 0) {
-        int wy = 0, wx = 0;
-        getmaxyx(chat_win, wy, wx);
-        if (wy > 0 && wx > 0 && wrapped_count > 0) {
-            int start_i = wrapped_count - added_wrapped;
-            if (start_i < 0) {
-                start_i = 0;
-            }
-            if (has_colors()) {
-                wattron(chat_win, COLOR_PAIR(pair));
-            }
-            for (int i = start_i; i < wrapped_count; i++) {
-                draw_utf8_at(chat_win, 0, 0, wrapped_buf[i].text, -1, 0);
-                waddch(chat_win, '\n');
-            }
-            if (has_colors()) {
-                wattroff(chat_win, COLOR_PAIR(pair));
-            }
-            wnoutrefresh(chat_win);
-            doupdate();
-        }
-    } else {
-        render_chat_window(chat_win);
-        doupdate();
-    }
+    render_chat_window(chat_win);
+    doupdate();
 }
 
 static void append_status(WINDOW *chat_win, const char *fmt, ...) {
@@ -758,14 +693,7 @@ static void handle_window_resize(WINDOW **chat_win, WINDOW **input_win,
 
     char note[128];
     snprintf(note, sizeof(note), "[Resized to %dx%d]", *max_x, *max_y);
-    int idx = (history_start + history_count) % MAX_HISTORY;
-    if (history_count < MAX_HISTORY) {
-        history_count++;
-    } else {
-        history_start = (history_start + 1) % MAX_HISTORY;
-    }
-    snprintf(history_buf[idx].text, sizeof(history_buf[idx].text), "%s", note);
-    history_buf[idx].pair = PAIR_STATUS;
+    record_history(PAIR_STATUS, note, *chat_win);
 
     rebuild_wrapped_lines(*chat_win);
     render_chat_window(*chat_win);
@@ -773,8 +701,20 @@ static void handle_window_resize(WINDOW **chat_win, WINDOW **input_win,
 }
 
 static void send_raw_line(SOCKET sock, const char *line) {
+    if (!line) {
+        return;
+    }
+    char sanitized[1024];
+    size_t j = 0;
+    for (size_t i = 0; line[i] != '\0' && j < sizeof(sanitized) - 1; i++) {
+        if (line[i] != '\r' && line[i] != '\n') {
+            sanitized[j++] = line[i];
+        }
+    }
+    sanitized[j] = '\0';
+
     char wire[1040];
-    int n = snprintf(wire, sizeof(wire), "%s\r\n", line);
+    int n = snprintf(wire, sizeof(wire), "%s\r\n", sanitized);
     if (n > 0 && n < (int)sizeof(wire)) {
         send(sock, wire, n, 0);
     }
@@ -914,7 +854,20 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win, const char *input) {
                 char wire[256];
                 snprintf(wire, sizeof(wire), "JOIN %s", arg);
                 send_raw_line(sock, wire);
-                set_target(arg);
+
+                char target_only[128];
+                const char *sp = strchr(arg, ' ');
+                if (sp) {
+                    size_t tlen = (size_t)(sp - arg);
+                    if (tlen >= sizeof(target_only)) {
+                        tlen = sizeof(target_only) - 1;
+                    }
+                    memcpy(target_only, arg, tlen);
+                    target_only[tlen] = '\0';
+                    set_target(target_only);
+                } else {
+                    set_target(arg);
+                }
                 append_status(chat_win, "[Joined %s]", chan);
             }
             return 0;
@@ -1049,6 +1002,10 @@ int main(int argc, char *argv[]) {
             set_nick(argv[++i]);
         } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             set_target(argv[++i]);
+        } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
+            chan_key = argv[++i];
+        } else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) {
+            pass = argv[++i];
         } else {
             fprintf(stderr, "Unknown or incomplete option: %s\n", argv[i]);
             print_usage(argv[0]);
@@ -1121,17 +1078,33 @@ int main(int argc, char *argv[]) {
     u_long mode = 1;
     ioctlsocket(sock, FIONBIO, &mode);
 
-    char init_msgs[1024];
-    int written = snprintf(
-        init_msgs,
-        sizeof(init_msgs),
-        "NICK %s\r\nUSER %s 0 * :MinGW User\r\nJOIN %s\r\n",
-        nick,
-        nick,
-        chan
-    );
-    if (written > 0 && written < (int)sizeof(init_msgs)) {
-        send(sock, init_msgs, written, 0);
+    char init_msgs[1280];
+    int pos = 0;
+    if (pass && pass[0] != '\0') {
+        pos += snprintf(init_msgs + pos, sizeof(init_msgs) - (size_t)pos, "PASS %s\r\n", pass);
+    }
+    if (chan_key && chan_key[0] != '\0') {
+        pos += snprintf(
+            init_msgs + pos,
+            sizeof(init_msgs) - (size_t)pos,
+            "NICK %s\r\nUSER %s 0 * :MinGW User\r\nJOIN %s %s\r\n",
+            nick,
+            nick,
+            chan,
+            chan_key
+        );
+    } else {
+        pos += snprintf(
+            init_msgs + pos,
+            sizeof(init_msgs) - (size_t)pos,
+            "NICK %s\r\nUSER %s 0 * :MinGW User\r\nJOIN %s\r\n",
+            nick,
+            nick,
+            chan
+        );
+    }
+    if (pos > 0 && pos < (int)sizeof(init_msgs)) {
+        send(sock, init_msgs, pos, 0);
     }
 
     char recv_buf[512];
@@ -1143,10 +1116,6 @@ int main(int argc, char *argv[]) {
         if (is_termresized() || (get_console_rows_cols(&cur_r, &cur_c) && (cur_r != max_y || cur_c != max_x))) {
             handle_window_resize(&chat_win, &input_win, &max_y, &max_x,
                                  input_buf, input_len, input_cursor);
-        }
-
-        if (poll_win32_mouse_wheel(chat_win)) {
-            redraw_input_line(input_win, max_x, input_buf, input_len, input_cursor);
         }
 
         fd_set readfds;
@@ -1170,16 +1139,24 @@ int main(int argc, char *argv[]) {
                 for (int i = 0; i < bytes; i++) {
                     char c = recv_buf[i];
                     if (c == '\n') {
+                        if (line_len > 0 && line_buf[line_len - 1] == '\r') {
+                            line_len--;
+                        }
                         line_buf[line_len] = '\0';
                         handle_irc_line(sock, chat_win, line_buf);
                         line_len = 0;
                     } else if (line_len < (int)sizeof(line_buf) - 1) {
                         line_buf[line_len++] = c;
                     } else {
+                        if (line_len > 0 && line_buf[line_len - 1] == '\r') {
+                            line_len--;
+                        }
                         line_buf[line_len] = '\0';
                         handle_irc_line(sock, chat_win, line_buf);
                         line_len = 0;
-                        line_buf[line_len++] = c;
+                        if (c != '\n') {
+                            line_buf[line_len++] = c;
+                        }
                     }
                 }
             } else if (bytes == 0 || (bytes == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)) {
