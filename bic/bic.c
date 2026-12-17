@@ -1655,7 +1655,7 @@ int main(int argc, char *argv[]) {
         pos += snprintf(
             init_msgs + pos,
             sizeof(init_msgs) - (size_t)pos,
-            "NICK %s\r\nUSER %s 0 * :MinGW User\r\nJOIN %s %s\r\n",
+            "NICK %s\r\nUSER %s 0 * :BIC IRC Client\r\nJOIN %s %s\r\n",
             nick,
             nick,
             chan,
