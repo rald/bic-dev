@@ -9,8 +9,8 @@
 #include <string.h>
 #include <time.h>
 
-#define MAX_HISTORY 500
-#define MAX_WRAPPED_LINES 4096
+#define MAX_HISTORY 1024
+#define MAX_WRAPPED_LINES 8192
 #define INPUT_BUF_SIZE 1024
 #define MAX_INPUT_HISTORY 200
 #define SEND_BUF_SIZE 16384
@@ -721,7 +721,6 @@ static void handle_window_resize(WINDOW **chat_win, WINDOW **input_win,
 
 /* ---------------- Partial Send & Receive Helpers ---------------- */
 
-/* Returns 1 if flushed (or empty), 0 if would block / still pending, -1 on fatal error. */
 static int flush_send_queue(SOCKET sock, WINDOW *chat_win) {
     while (send_q.len > 0) {
         int sent = send(sock, send_q.buf, send_q.len, 0);
@@ -744,7 +743,6 @@ static int flush_send_queue(SOCKET sock, WINDOW *chat_win) {
     return 1;
 }
 
-/* Appends raw bytes to send_q and attempts an immediate partial/full flush. */
 static int enqueue_and_flush(SOCKET sock, WINDOW *chat_win, const char *data, int len) {
     if (!data || len <= 0) {
         return 1;
@@ -1378,7 +1376,6 @@ static void send_privmsg_chunked(SOCKET sock, WINDOW *chat_win,
     }
 }
 
-/* Returns 1 if the client should quit, 0 otherwise. */
 static int handle_user_input(SOCKET sock, WINDOW *chat_win,
                              InputHistory *ih, const char *input) {
     scroll_offset = 0;
