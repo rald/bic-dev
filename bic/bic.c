@@ -9,6 +9,8 @@
 #include <string.h>
 #include <time.h>
 
+#define BIC_VERSION "0.1.0"
+
 #define MAX_HISTORY 1024
 #define MAX_WRAPPED_LINES 8192
 #define INPUT_BUF_SIZE 1024
@@ -45,9 +47,8 @@ const char *server   = "irc.libera.chat";
 const char *port     = "6667";
 char nick_buf[32]    = "bic-user-0000";
 const char *nick     = nick_buf;
-char target_buf[128] = "#pantasya";
+char target_buf[128] = "";
 const char *chan     = target_buf;
-const char *chan_key = NULL;
 const char *pass     = NULL;
 
 static ChatEntry history_buf[MAX_HISTORY];
@@ -80,7 +81,6 @@ static void add_names_token(const char *tok) {
              sizeof(names_buf_nicks[names_buf_count]), "%s", tok);
     names_buf_count++;
 }
-
 
 static WINDOW *ui_input_win = NULL;
 static int ui_max_x = 80;
@@ -497,14 +497,12 @@ static void generate_default_nick(char *buf, size_t size) {
 }
 
 static void print_usage(const char *prog) {
-    printf("Usage: %s [-s server] [-p port] [-n nick] [-c channel] [-k key] [-P password] [-h]\n", prog);
-    printf("  -s <server>    IRC server host (default: irc.libera.chat)\n");
-    printf("  -p <port>      IRC server port (default: 6667)\n");
-    printf("  -n <nick>      Nickname (default: bic-user-XXXX random 4-digit hex)\n");
-    printf("  -c <channel>   Channel to join (default: #pantasya)\n");
-    printf("  -k <key>       Channel key for joining password-protected channels\n");
-    printf("  -P <password>  Server connection password (PASS)\n");
-    printf("  -h, --help     Show this help message\n");
+    printf("Usage: %s [-h host] [-p port] [-n nick] [-k pass] [-v]\n", prog);
+    printf("  -h <host>    IRC server host (default: irc.libera.chat)\n");
+    printf("  -p <port>    IRC server port (default: 6667)\n");
+    printf("  -n <nick>    Nickname (default: bic-user-XXXX random 4-digit hex)\n");
+    printf("  -k <pass>    Server connection password (PASS)\n");
+    printf("  -v           Print version and exit\n");
 }
 
 static void init_ui_colors(WINDOW *chat_win, WINDOW *input_win) {
@@ -1392,28 +1390,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             return 0;
         }
 
-        if (strcmp(cmd, "c") == 0) {
-            history_count = 0;
-            history_start = 0;
-            wrapped_count = 0;
-            scroll_offset = 0;
-            if (chat_win) {
-                clearok(curscr, TRUE);
-                touchwin(chat_win);
-                render_chat_window(chat_win);
-            }
-            return 0;
-        }
-
-        if (strncmp(cmd, "e ", 2) == 0) {
-            const char *arg = cmd + 2;
-            while (*arg == ' ') arg++;
-            if (*arg != '\0' && *chan != '\0') {
-                send_privmsg_chunked(sock, chat_win, chan, arg, 0);
-            }
-            return 0;
-        }
-
+        /* :j <channel> [key] -> join <channel> [key] */
         if (strncmp(cmd, "j ", 2) == 0) {
             const char *arg = cmd + 2;
             while (*arg == ' ') arg++;
@@ -1440,6 +1417,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             return 0;
         }
 
+        /* :l [channel] -> part <channel> */
         if (strncmp(cmd, "l", 1) == 0 && (cmd[1] == '\0' || cmd[1] == ' ')) {
             const char *arg = cmd + 1;
             while (*arg == ' ') arg++;
@@ -1453,6 +1431,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             return 0;
         }
 
+        /* :m <target> <message> -> PRIVMSG target :message */
         if (strncmp(cmd, "m ", 2) == 0) {
             const char *p = cmd + 2;
             while (*p == ' ') p++;
@@ -1475,6 +1454,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             return 0;
         }
 
+        /* :s <target> -> target */
         if (strncmp(cmd, "s ", 2) == 0) {
             const char *arg = cmd + 2;
             while (*arg == ' ') arg++;
@@ -1485,33 +1465,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             return 0;
         }
 
-        if (strncmp(cmd, "n ", 2) == 0) {
-            const char *arg = cmd + 2;
-            while (*arg == ' ') arg++;
-            if (*arg != '\0') {
-                char wire[128];
-                snprintf(wire, sizeof(wire), "NICK %s", arg);
-                send_raw_line(sock, chat_win, wire);
-                set_nick(arg);
-                append_status(chat_win, "[Nickname set to %s]", nick);
-            }
-            return 0;
-        }
-
-        if (strncmp(cmd, "t ", 2) == 0) {
-            const char *arg = cmd + 2;
-            while (*arg == ' ') arg++;
-            if (*arg != '\0' && *chan != '\0') {
-                char wire[1040];
-                snprintf(wire, sizeof(wire), "TOPIC %s :%s", chan, arg);
-                send_raw_line(sock, chat_win, wire);
-                char line_out[1280];
-                snprintf(line_out, sizeof(line_out), "<-- %s", wire);
-                append_chat_line(chat_win, PAIR_SELF, line_out);
-            }
-            return 0;
-        }
-
+        /* :q [message] -> quit message */
         if (strcmp(cmd, "q") == 0 || strncmp(cmd, "q ", 2) == 0) {
             const char *reason = (cmd[1] == ' ') ? cmd + 2 : "Leaving";
             while (*reason == ' ') reason++;
@@ -1520,18 +1474,6 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             send_raw_line(sock, chat_win, wire);
             flush_send_queue(sock, chat_win);
             return 1;
-        }
-
-        if (strcmp(cmd, "NAMES") == 0 || strcmp(cmd, "names") == 0) {
-            if (*chan != '\0') {
-                char wire[256];
-                snprintf(wire, sizeof(wire), "NAMES %s", chan);
-                send_raw_line(sock, chat_win, wire);
-                char line_out[280];
-                snprintf(line_out, sizeof(line_out), "<-- %s", wire);
-                append_chat_line(chat_win, PAIR_SELF, line_out);
-                return 0;
-            }
         }
 
         send_raw_line(sock, chat_win, cmd);
@@ -1556,21 +1498,17 @@ int main(int argc, char *argv[]) {
     generate_default_nick(nick_buf, sizeof(nick_buf));
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_usage(argv[0]);
-            return 0;
-        } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-h") == 0 && i + 1 < argc) {
             server = argv[++i];
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             port = argv[++i];
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             set_nick(argv[++i]);
-        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-            set_target(argv[++i]);
         } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
-            chan_key = argv[++i];
-        } else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) {
             pass = argv[++i];
+        } else if (strcmp(argv[i], "-v") == 0) {
+            printf("bic %s\n", BIC_VERSION);
+            return 0;
         } else {
             fprintf(stderr, "Unknown or incomplete option: %s\n", argv[i]);
             print_usage(argv[0]);
@@ -1632,7 +1570,7 @@ int main(int argc, char *argv[]) {
     nodelay(input_win, TRUE);
 
     init_ui_colors(chat_win, input_win);
-    append_status(chat_win, "Connected to %s:%s as %s (target %s)", server, port, nick, chan);
+    append_status(chat_win, "Connected to %s:%s as %s", server, port, nick);
 
     char input_buf[INPUT_BUF_SIZE] = {0};
     int input_len = 0;
@@ -1646,31 +1584,18 @@ int main(int argc, char *argv[]) {
     u_long mode = 1;
     ioctlsocket(sock, FIONBIO, &mode);
 
-    char init_msgs[1280];
+    char init_msgs[1024];
     int pos = 0;
     if (pass && pass[0] != '\0') {
         pos += snprintf(init_msgs + pos, sizeof(init_msgs) - (size_t)pos, "PASS %s\r\n", pass);
     }
-    if (chan_key && chan_key[0] != '\0') {
-        pos += snprintf(
-            init_msgs + pos,
-            sizeof(init_msgs) - (size_t)pos,
-            "NICK %s\r\nUSER %s 0 * :BIC IRC Client\r\nJOIN %s %s\r\n",
-            nick,
-            nick,
-            chan,
-            chan_key
-        );
-    } else {
-        pos += snprintf(
-            init_msgs + pos,
-            sizeof(init_msgs) - (size_t)pos,
-            "NICK %s\r\nUSER %s 0 * :BIC IRC Client\r\nJOIN %s\r\n",
-            nick,
-            nick,
-            chan
-        );
-    }
+    pos += snprintf(
+        init_msgs + pos,
+        sizeof(init_msgs) - (size_t)pos,
+        "NICK %s\r\nUSER %s 0 * :BIC IRC Client\r\n",
+        nick,
+        nick
+    );
     if (pos > 0 && pos < (int)sizeof(init_msgs)) {
         enqueue_and_flush(sock, chat_win, init_msgs, pos);
     }
