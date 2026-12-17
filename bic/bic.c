@@ -60,6 +60,28 @@ static int wrapped_count = 0;
 
 static SendQueue send_q;
 
+#define MAX_NAMES_NICKS 512
+#define MAX_NICK_TOKEN 128
+
+static char names_buf_chan[128] = {0};
+static char names_buf_nicks[MAX_NAMES_NICKS][MAX_NICK_TOKEN];
+static int names_buf_count = 0;
+
+static void reset_names_buffer(void) {
+    names_buf_chan[0] = '\0';
+    names_buf_count = 0;
+}
+
+static void add_names_token(const char *tok) {
+    if (!tok || tok[0] == '\0' || names_buf_count >= MAX_NAMES_NICKS) {
+        return;
+    }
+    snprintf(names_buf_nicks[names_buf_count],
+             sizeof(names_buf_nicks[names_buf_count]), "%s", tok);
+    names_buf_count++;
+}
+
+
 static WINDOW *ui_input_win = NULL;
 static int ui_max_x = 80;
 static const char *ui_input_buf = "";
@@ -1066,12 +1088,205 @@ static int try_format_kick(const char *line, char *out, size_t out_size) {
     return 1;
 }
 
+#if defined(_WIN32)
+#define NAMES_STRCASECMP _stricmp
+#else
+#define NAMES_STRCASECMP strcasecmp
+#endif
+
+static int names_rank_order(const char *tok) {
+    if (!tok || tok[0] == '\0') {
+        return 99;
+    }
+    switch ((unsigned char)tok[0]) {
+        case '~': return 0;
+        case '&': return 1;
+        case '@': return 2;
+        case '%': return 3;
+        case '+': return 4;
+        default:  return 5;
+    }
+}
+
+static const char *names_bare_nick(const char *tok) {
+    if (!tok) {
+        return "";
+    }
+    if (names_rank_order(tok) < 5) {
+        return tok + 1;
+    }
+    return tok;
+}
+
+static int compare_names_tokens(const void *a, const void *b) {
+    const char *sa = (const char *)a;
+    const char *sb = (const char *)b;
+
+    int ra = names_rank_order(sa);
+    int rb = names_rank_order(sb);
+    if (ra != rb) {
+        return (ra < rb) ? -1 : 1;
+    }
+
+    int cmp = NAMES_STRCASECMP(names_bare_nick(sa), names_bare_nick(sb));
+    if (cmp != 0) {
+        return cmp;
+    }
+    return strcmp(sa, sb);
+}
+
+static void flush_names_pretty(WINDOW *chat_win) {
+    const char *label = (names_buf_chan[0] != '\0') ? names_buf_chan : chan;
+    if (!label || label[0] == '\0') {
+        label = "(channel)";
+    }
+
+    if (names_buf_count <= 0) {
+        append_status(chat_win, "[NAMES %s: no users listed]", label);
+        reset_names_buffer();
+        return;
+    }
+
+    qsort(names_buf_nicks, (size_t)names_buf_count,
+          sizeof(names_buf_nicks[0]), compare_names_tokens);
+
+    append_status(chat_win, "[NAMES %s (%d)]", label, names_buf_count);
+
+    int i = 0;
+    while (i < names_buf_count) {
+        int rank = names_rank_order(names_buf_nicks[i]);
+        int start = i;
+        while (i < names_buf_count && names_rank_order(names_buf_nicks[i]) == rank) {
+            i++;
+        }
+        int group_count = i - start;
+
+        const char *group_name = "Users";
+        switch (rank) {
+            case 0: group_name = "Owners (~)";   break;
+            case 1: group_name = "Admins (&)";   break;
+            case 2: group_name = "Ops (@)";      break;
+            case 3: group_name = "Half-ops (%)"; break;
+            case 4: group_name = "Voiced (+)";   break;
+            default: group_name = "Users";       break;
+        }
+
+        char row[512];
+        int n = snprintf(row, sizeof(row), "  [%s %d] ", group_name, group_count);
+        size_t pos = (n > 0 && (size_t)n < sizeof(row)) ? (size_t)n : 0;
+
+        for (int g = start; g < i; g++) {
+            const char *bare = names_bare_nick(names_buf_nicks[g]);
+            int has_item = (g > start);
+            size_t need = strlen(bare) + (has_item ? 2 : 0);
+
+            if (pos + need >= sizeof(row) - 1) {
+                append_chat_line(chat_win, PAIR_CHAT, row);
+                n = snprintf(row, sizeof(row), "    %s", bare);
+                pos = (n > 0 && (size_t)n < sizeof(row)) ? (size_t)n : 0;
+            } else {
+                if (has_item) {
+                    pos += (size_t)snprintf(row + pos, sizeof(row) - pos, ", ");
+                }
+                pos += (size_t)snprintf(row + pos, sizeof(row) - pos, "%s", bare);
+            }
+        }
+
+        if (pos > 0) {
+            append_chat_line(chat_win, PAIR_CHAT, row);
+        }
+    }
+
+    reset_names_buffer();
+}
+
+static int try_handle_names_numeric(WINDOW *chat_win, const char *line) {
+    char prefix_sender[128];
+    const char *p = skip_irc_tags_and_prefix(line, prefix_sender, sizeof(prefix_sender));
+    if (!p) {
+        return 0;
+    }
+
+    if (strncmp(p, "353 ", 4) == 0) {
+        p += 4;
+        while (*p == ' ') p++;
+
+        const char *sp = strchr(p, ' ');
+        if (!sp) return 1;
+        p = sp + 1;
+        while (*p == ' ') p++;
+
+        if (*p == '=' || *p == '*' || *p == '@') {
+            p++;
+            while (*p == ' ') p++;
+        }
+
+        sp = strchr(p, ' ');
+        if (!sp) return 1;
+        size_t clen = (size_t)(sp - p);
+        if (clen > 0 && clen < sizeof(names_buf_chan)) {
+            if (names_buf_chan[0] != '\0' &&
+                strncmp(names_buf_chan, p, clen) != 0 &&
+                names_buf_count > 0) {
+                flush_names_pretty(chat_win);
+            }
+            memcpy(names_buf_chan, p, clen);
+            names_buf_chan[clen] = '\0';
+        }
+
+        p = sp + 1;
+        while (*p == ' ') p++;
+        if (*p == ':') p++;
+
+        while (*p != '\0') {
+            while (*p == ' ') p++;
+            if (*p == '\0') break;
+            const char *end = p;
+            while (*end != '\0' && *end != ' ') end++;
+            size_t tlen = (size_t)(end - p);
+            if (tlen > 0 && tlen < MAX_NICK_TOKEN) {
+                char tok[MAX_NICK_TOKEN];
+                memcpy(tok, p, tlen);
+                tok[tlen] = '\0';
+                add_names_token(tok);
+            }
+            p = end;
+        }
+        return 1;
+    }
+
+    if (strncmp(p, "366 ", 4) == 0) {
+        p += 4;
+        while (*p == ' ') p++;
+        const char *sp = strchr(p, ' ');
+        if (sp) {
+            p = sp + 1;
+            while (*p == ' ') p++;
+            const char *cend = p;
+            while (*cend != '\0' && *cend != ' ') cend++;
+            size_t clen = (size_t)(cend - p);
+            if (clen > 0 && clen < sizeof(names_buf_chan) && names_buf_chan[0] == '\0') {
+                memcpy(names_buf_chan, p, clen);
+                names_buf_chan[clen] = '\0';
+            }
+        }
+        flush_names_pretty(chat_win);
+        return 1;
+    }
+
+    return 0;
+}
+
 static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
     size_t len = strlen(line);
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
         line[--len] = '\0';
     }
     if (len == 0) {
+        return;
+    }
+
+    if (try_handle_names_numeric(chat_win, line)) {
         return;
     }
 
@@ -1308,6 +1523,18 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
             send_raw_line(sock, chat_win, wire);
             flush_send_queue(sock, chat_win);
             return 1;
+        }
+
+        if (strcmp(cmd, "NAMES") == 0 || strcmp(cmd, "names") == 0) {
+            if (*chan != '\0') {
+                char wire[256];
+                snprintf(wire, sizeof(wire), "NAMES %s", chan);
+                send_raw_line(sock, chat_win, wire);
+                char line_out[280];
+                snprintf(line_out, sizeof(line_out), "<-- %s", wire);
+                append_chat_line(chat_win, PAIR_SELF, line_out);
+                return 0;
+            }
         }
 
         send_raw_line(sock, chat_win, cmd);
