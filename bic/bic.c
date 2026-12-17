@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <wchar.h>
 
 #define MAX_HISTORY 500
 #define MAX_WRAPPED_LINES 4096
@@ -172,248 +171,41 @@ static int input_history_step_down(InputHistory *ih, char *input_buf,
     return 1;
 }
 
-/* ---------------- UTF-8 & Display Width Helpers ---------------- */
+/* ---------------- ASCII Display Helpers ---------------- */
 
-static int utf8_decode_one(const char *s, const char *end, unsigned int *out_cp) {
-    if (!s || s >= end || (unsigned char)*s == 0) {
+static int ascii_is_printable(unsigned char c) {
+    return (c >= 0x20 && c <= 0x7E);
+}
+
+static int ascii_display_cols(const char *s, int byte_len) {
+    if (!s || byte_len <= 0) {
         return 0;
     }
-    unsigned char b0 = (unsigned char)s[0];
-    if (b0 < 0x80) {
-        *out_cp = b0;
-        return 1;
-    }
-    if ((b0 & 0xE0) == 0xC0 && (end - s) >= 2) {
-        unsigned char b1 = (unsigned char)s[1];
-        if ((b1 & 0xC0) == 0x80) {
-            unsigned int cp = ((b0 & 0x1FU) << 6) | (b1 & 0x3FU);
-            if (cp >= 0x80) {
-                *out_cp = cp;
-                return 2;
-            }
-        }
-    } else if ((b0 & 0xF0) == 0xE0 && (end - s) >= 3) {
-        unsigned char b1 = (unsigned char)s[1];
-        unsigned char b2 = (unsigned char)s[2];
-        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-            unsigned int cp = ((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU);
-            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
-                *out_cp = cp;
-                return 3;
-            }
-        }
-    } else if ((b0 & 0xF8) == 0xF0 && (end - s) >= 4) {
-        unsigned char b1 = (unsigned char)s[1];
-        unsigned char b2 = (unsigned char)s[2];
-        unsigned char b3 = (unsigned char)s[3];
-        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
-            unsigned int cp = ((b0 & 0x07U) << 18) | ((b1 & 0x3FU) << 12) |
-                              ((b2 & 0x3FU) << 6) | (b3 & 0x3FU);
-            if (cp >= 0x10000 && cp <= 0x10FFFF) {
-                *out_cp = cp;
-                return 4;
-            }
-        }
-    }
-    *out_cp = b0;
-    return 1;
+    return byte_len;
 }
 
-static int utf8_encode_cp(unsigned int cp, char out[4]) {
-    if (cp <= 0x7F) {
-        out[0] = (char)cp;
-        return 1;
-    }
-    if (cp <= 0x7FF) {
-        out[0] = (char)(0xC0 | ((cp >> 6) & 0x1F));
-        out[1] = (char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp <= 0xFFFF) {
-        if (cp >= 0xD800 && cp <= 0xDFFF) {
-            return 0;
-        }
-        out[0] = (char)(0xE0 | ((cp >> 12) & 0x0F));
-        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[2] = (char)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    if (cp <= 0x10FFFF) {
-        out[0] = (char)(0xF0 | ((cp >> 18) & 0x07));
-        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[3] = (char)(0x80 | (cp & 0x3F));
-        return 4;
-    }
-    return 0;
-}
-
-static int utf8_prev_index(const char *buf, int pos) {
-    if (pos <= 0) {
+static int ascii_prefix_bytes_for_cols(const char *s, int len, int max_cols) {
+    if (!s || len <= 0 || max_cols <= 0) {
         return 0;
     }
-    int i = pos - 1;
-    while (i > 0 && (((unsigned char)buf[i] & 0xC0) == 0x80)) {
-        i--;
-    }
-    return i;
+    return (len < max_cols) ? len : max_cols;
 }
 
-static int utf8_next_index(const char *buf, int len, int pos) {
-    if (pos >= len) {
-        return len;
-    }
-    unsigned int cp = 0;
-    int step = utf8_decode_one(buf + pos, buf + len, &cp);
-    return (pos + step <= len) ? (pos + step) : len;
-}
-
-static int utf8_floor_boundary(const char *s, int len, int desired) {
-    if (!s || len <= 0 || desired <= 0) {
-        return 0;
-    }
-    if (desired >= len) {
-        return len;
-    }
-    int pos = desired;
-    while (pos > 0 && (((unsigned char)s[pos] & 0xC0) == 0x80)) {
-        pos--;
-    }
-    unsigned int cp = 0;
-    int step = utf8_decode_one(s + pos, s + len, &cp);
-    if (pos + step > desired && pos > 0) {
-        pos = utf8_prev_index(s, pos);
-    }
-    return (pos > 0) ? pos : 1;
-}
-
-/* Returns terminal column width: 0 for zero-width/modifiers, 2 for CJK/emoji, 1 otherwise. */
-static int codepoint_columns(unsigned int cp) {
-    if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) {
-        return 0;
-    }
-    /* Combining diacritics, emoji modifiers, variation selectors, ZWJ */
-    if ((cp >= 0x0300 && cp <= 0x036F) ||
-        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
-        (cp >= 0x20D0 && cp <= 0x20FF) ||
-        (cp >= 0xFE00 && cp <= 0xFE0F) ||
-        (cp >= 0xFE20 && cp <= 0xFE2F) ||
-        (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
-        cp == 0x200B || cp == 0x200C || cp == 0x200D) {
-        return 0;
-    }
-
-    /* CJK, Hangul, Kana, Fullwidth forms, and Emoji blocks */
-    if ((cp >= 0x1100 && cp <= 0x115F) ||
-        (cp >= 0x231A && cp <= 0x231B) ||
-        (cp >= 0x23E9 && cp <= 0x23F3) ||
-        (cp >= 0x23F8 && cp <= 0x23FA) ||
-        (cp >= 0x2460 && cp <= 0x24FF) ||
-        (cp >= 0x25A0 && cp <= 0x27BF) ||
-        (cp >= 0x2934 && cp <= 0x2935) ||
-        (cp >= 0x2B05 && cp <= 0x2B07) ||
-        (cp >= 0x2B1B && cp <= 0x2B1C) ||
-        (cp == 0x2B50 || cp == 0x2B55) ||
-        (cp >= 0x2E80 && cp <= 0x9FFF) ||
-        (cp >= 0xAC00 && cp <= 0xD7AF) ||
-        (cp >= 0xF900 && cp <= 0xFAFF) ||
-        (cp >= 0xFE10 && cp <= 0xFE19) ||
-        (cp >= 0xFE30 && cp <= 0xFE6F) ||
-        (cp >= 0xFF00 && cp <= 0xFF60) ||
-        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-        (cp >= 0x1F000 && cp <= 0x1FAFF) ||
-        (cp >= 0x20000 && cp <= 0x3FFFD)) {
-        return 2;
-    }
-
-    return 1;
-}
-
-static int utf8_display_cols(const char *s, int byte_len) {
-    int cols = 0;
-    int pos = 0;
-    while (pos < byte_len) {
-        unsigned int cp = 0;
-        int step = utf8_decode_one(s + pos, s + byte_len, &cp);
-        cols += codepoint_columns(cp);
-        pos += step;
-    }
-    return cols;
-}
-
-static int utf8_prefix_bytes_for_cols(const char *s, int len, int max_cols) {
-    int cols = 0;
-    int pos = 0;
-    while (pos < len) {
-        unsigned int cp = 0;
-        int step = utf8_decode_one(s + pos, s + len, &cp);
-        int cw = codepoint_columns(cp);
-        if (cols + cw > max_cols) {
-            break;
-        }
-        cols += cw;
-        pos += step;
-    }
-    return pos;
-}
-
-#ifdef PDC_WIDE
-static int utf8_to_wide_buf(const char *src, int byte_len, wchar_t *dst, int dst_cap) {
-    if (!src || byte_len <= 0 || !dst || dst_cap <= 1) {
-        if (dst && dst_cap > 0) {
-            dst[0] = L'\0';
-        }
-        return 0;
-    }
-    int wpos = 0;
-    int pos = 0;
-    while (pos < byte_len && wpos < dst_cap - 1) {
-        unsigned int cp = 0;
-        int step = utf8_decode_one(src + pos, src + byte_len, &cp);
-        pos += step;
-
-        if (cp <= 0xFFFF) {
-            dst[wpos++] = (wchar_t)cp;
-        } else if (cp <= 0x10FFFF && wpos + 2 < dst_cap) {
-            unsigned int v = cp - 0x10000;
-            dst[wpos++] = (wchar_t)(0xD800 + ((v >> 10) & 0x3FF));
-            dst[wpos++] = (wchar_t)(0xDC00 + (v & 0x3FF));
-        }
-    }
-    dst[wpos] = L'\0';
-    return wpos;
-}
-#endif
-
-static void draw_utf8_at(WINDOW *win, int y, int x, const char *utf8, int max_bytes, int use_move) {
-    if (!win || !utf8) {
+static void draw_ascii_at(WINDOW *win, int y, int x, const char *str, int max_bytes, int use_move) {
+    if (!win || !str) {
         return;
     }
-    int len = (int)strlen(utf8);
+    int len = (int)strlen(str);
     if (max_bytes >= 0 && max_bytes < len) {
         len = max_bytes;
     }
     if (len <= 0) {
         return;
     }
-
-#ifdef PDC_WIDE
-    wchar_t wbuf[512];
-    int wlen = utf8_to_wide_buf(utf8, len, wbuf, (int)(sizeof(wbuf) / sizeof(wbuf[0])));
-    if (wlen > 0) {
-        if (use_move) {
-            mvwaddnwstr(win, y, x, wbuf, wlen);
-        } else {
-            waddnwstr(win, wbuf, wlen);
-        }
-        return;
-    }
-#endif
     if (use_move) {
-        mvwaddnstr(win, y, x, utf8, len);
+        mvwaddnstr(win, y, x, str, len);
     } else {
-        waddnstr(win, utf8, len);
+        waddnstr(win, str, len);
     }
 }
 
@@ -498,21 +290,16 @@ static void wrap_entry_into(short pair, const char *text, int max_cols) {
         int last_space_cols = 0;
 
         while (i < total) {
-            unsigned int cp = 0;
-            int step = utf8_decode_one(text + i, text + total, &cp);
-            int cwidth = codepoint_columns(cp);
-
-            if (cols + cwidth > max_cols && cols > 0) {
+            unsigned char c = (unsigned char)text[i];
+            if (cols + 1 > max_cols && cols > 0) {
                 break;
             }
-
-            if (cp == ' ') {
+            if (c == ' ') {
                 last_space_idx = i;
                 last_space_cols = cols;
             }
-
-            cols += cwidth;
-            i += step;
+            cols++;
+            i++;
         }
 
         if (i >= total) {
@@ -624,14 +411,14 @@ static void render_chat_window(WINDOW *chat_win) {
     for (int i = start_i; i < end_i && row < vis_rows; i++) {
         int max_line_cols = (wx > 2) ? (wx - 2) : 1;
         int line_len = (int)strlen(wrapped_buf[i].text);
-        int fit_bytes = utf8_prefix_bytes_for_cols(wrapped_buf[i].text, line_len, max_line_cols);
-        int used_cols = (fit_bytes > 0) ? utf8_display_cols(wrapped_buf[i].text, fit_bytes) : 0;
+        int fit_bytes = ascii_prefix_bytes_for_cols(wrapped_buf[i].text, line_len, max_line_cols);
+        int used_cols = (fit_bytes > 0) ? ascii_display_cols(wrapped_buf[i].text, fit_bytes) : 0;
 
         if (has_colors()) {
             wattron(chat_win, COLOR_PAIR(wrapped_buf[i].pair));
         }
         if (fit_bytes > 0) {
-            draw_utf8_at(chat_win, row, 0, wrapped_buf[i].text, fit_bytes, 1);
+            draw_ascii_at(chat_win, row, 0, wrapped_buf[i].text, fit_bytes, 1);
         }
         if (has_colors()) {
             wattroff(chat_win, COLOR_PAIR(wrapped_buf[i].pair));
@@ -757,7 +544,7 @@ static void redraw_input_line(WINDOW *input_win, int max_x,
         avail_cols = 1;
     }
 
-    int cursor_col_in_buf = utf8_display_cols(buf, cursor);
+    int cursor_col_in_buf = ascii_display_cols(buf, cursor);
     int start_col = 0;
     if (cursor_col_in_buf >= avail_cols) {
         start_col = cursor_col_in_buf - avail_cols + 1;
@@ -766,11 +553,11 @@ static void redraw_input_line(WINDOW *input_win, int max_x,
         start_col = 0;
     }
 
-    int start_byte = utf8_prefix_bytes_for_cols(buf, len, start_col);
-    int vis_bytes = utf8_prefix_bytes_for_cols(buf + start_byte, len - start_byte, avail_cols);
+    int start_byte = ascii_prefix_bytes_for_cols(buf, len, start_col);
+    int vis_bytes = ascii_prefix_bytes_for_cols(buf + start_byte, len - start_byte, avail_cols);
 
     if (vis_bytes > 0) {
-        draw_utf8_at(input_win, 0, prompt_len, buf + start_byte, vis_bytes, 1);
+        draw_ascii_at(input_win, 0, prompt_len, buf + start_byte, vis_bytes, 1);
     }
 
     int cur_col = prompt_len + (cursor_col_in_buf - start_col);
@@ -821,13 +608,13 @@ static void append_chat_line(WINDOW *chat_win, short pair, const char *text) {
                 continue;
             }
 
-            /* Strip all other C0 control characters (including ^B/0x02, ^_/0x1F, ^V/0x16, ^O/0x0F, CR, LF) and DEL (0x7F) */
-            if (c < 0x20 || c == 0x7F) {
+            /* Replace control characters, DEL, and non-ASCII bytes with '?' */
+            if (!ascii_is_printable(c)) {
+                clean[j++] = '?';
                 i++;
                 continue;
             }
 
-            /* Preserve printable ASCII and UTF-8 bytes */
             clean[j++] = (char)c;
             i++;
         }
@@ -967,8 +754,9 @@ static void send_raw_line(SOCKET sock, WINDOW *chat_win, const char *line) {
     char sanitized[IRC_MAX_PAYLOAD + 1];
     size_t j = 0;
     for (size_t i = 0; line[i] != '\0' && j < IRC_MAX_PAYLOAD; i++) {
-        if (line[i] != '\r' && line[i] != '\n') {
-            sanitized[j++] = line[i];
+        unsigned char c = (unsigned char)line[i];
+        if (ascii_is_printable(c)) {
+            sanitized[j++] = (char)c;
         }
     }
     sanitized[j] = '\0';
@@ -994,13 +782,15 @@ static void set_nick(const char *new_nick) {
     }
 }
 
-static int try_format_privmsg(const char *line, char *out, size_t out_size) {
+static const char *skip_irc_tags_and_prefix(const char *line,
+                                            char *sender, size_t sender_size) {
     const char *p = line;
+    snprintf(sender, sender_size, "unknown");
 
     if (*p == '@') {
         const char *sp = strchr(p, ' ');
         if (!sp) {
-            return 0;
+            return NULL;
         }
         p = sp + 1;
         while (*p == ' ') {
@@ -1008,12 +798,11 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
         }
     }
 
-    char sender[128] = "unknown";
     if (*p == ':') {
         p++;
         const char *sp = strchr(p, ' ');
         if (!sp) {
-            return 0;
+            return NULL;
         }
         const char *bang = p;
         while (bang < sp && *bang != '!') {
@@ -1023,8 +812,8 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
         if (nlen == 0) {
             nlen = (size_t)(sp - p);
         }
-        if (nlen >= sizeof(sender)) {
-            nlen = sizeof(sender) - 1;
+        if (nlen >= sender_size) {
+            nlen = sender_size - 1;
         }
         memcpy(sender, p, nlen);
         sender[nlen] = '\0';
@@ -1035,9 +824,16 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
         }
     }
 
-    if (strncmp(p, "PRIVMSG ", 8) != 0) {
+    return p;
+}
+
+static int try_format_privmsg(const char *line, char *out, size_t out_size) {
+    char sender[128];
+    const char *p = skip_irc_tags_and_prefix(line, sender, sizeof(sender));
+    if (!p || strncmp(p, "PRIVMSG ", 8) != 0) {
         return 0;
     }
+
     p += 8;
     while (*p == ' ') {
         p++;
@@ -1072,6 +868,204 @@ static int try_format_privmsg(const char *line, char *out, size_t out_size) {
     return 1;
 }
 
+static int try_format_join(const char *line, char *out, size_t out_size) {
+    char sender[128];
+    const char *p = skip_irc_tags_and_prefix(line, sender, sizeof(sender));
+    if (!p || strncmp(p, "JOIN ", 5) != 0) {
+        return 0;
+    }
+
+    p += 5;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == ':') {
+        p++;
+    }
+    if (*p == '\0') {
+        return 0;
+    }
+
+    char channel[128];
+    size_t clen = 0;
+    while (p[clen] != '\0' && p[clen] != ' ' && clen < sizeof(channel) - 1) {
+        clen++;
+    }
+    if (clen == 0) {
+        return 0;
+    }
+    memcpy(channel, p, clen);
+    channel[clen] = '\0';
+
+    snprintf(out, out_size, "--> %s * %s has joined", channel, sender);
+    return 1;
+}
+
+static int try_format_part(const char *line, char *out, size_t out_size) {
+    char sender[128];
+    const char *p = skip_irc_tags_and_prefix(line, sender, sizeof(sender));
+    if (!p || strncmp(p, "PART ", 5) != 0) {
+        return 0;
+    }
+
+    p += 5;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == ':') {
+        p++;
+    }
+    if (*p == '\0') {
+        return 0;
+    }
+
+    char channel[128];
+    size_t clen = 0;
+    while (p[clen] != '\0' && p[clen] != ' ' && clen < sizeof(channel) - 1) {
+        clen++;
+    }
+    if (clen == 0) {
+        return 0;
+    }
+    memcpy(channel, p, clen);
+    channel[clen] = '\0';
+
+    p += clen;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == ':') {
+        p++;
+    }
+
+    const char *reason = (*p != '\0') ? p : "Left";
+    snprintf(out, out_size, "--> %s * %s has left (%s)", channel, sender, reason);
+    return 1;
+}
+
+static int try_format_quit(const char *line, char *out, size_t out_size) {
+    char sender[128];
+    const char *p = skip_irc_tags_and_prefix(line, sender, sizeof(sender));
+    if (!p || strncmp(p, "QUIT", 4) != 0) {
+        return 0;
+    }
+
+    p += 4;
+    if (*p != '\0' && *p != ' ') {
+        return 0;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == ':') {
+        p++;
+    }
+
+    const char *reason = (*p != '\0') ? p : "Quit";
+    snprintf(out, out_size, "--> * %s has quit (%s)", sender, reason);
+    return 1;
+}
+
+static int try_format_nick(const char *line, char *out, size_t out_size) {
+    char sender[128];
+    const char *p = skip_irc_tags_and_prefix(line, sender, sizeof(sender));
+    if (!p || strncmp(p, "NICK", 4) != 0) {
+        return 0;
+    }
+
+    p += 4;
+    if (*p != '\0' && *p != ' ') {
+        return 0;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == ':') {
+        p++;
+    }
+    if (*p == '\0') {
+        return 0;
+    }
+
+    char new_nick[128];
+    size_t nlen = 0;
+    while (p[nlen] != '\0' && p[nlen] != ' ' && p[nlen] != '\r' && p[nlen] != '\n' &&
+           nlen < sizeof(new_nick) - 1) {
+        nlen++;
+    }
+    if (nlen == 0) {
+        return 0;
+    }
+    memcpy(new_nick, p, nlen);
+    new_nick[nlen] = '\0';
+
+    if (nick && strcmp(sender, nick) == 0) {
+        set_nick(new_nick);
+    }
+
+    snprintf(out, out_size, "--> * %s is now known as %s", sender, new_nick);
+    return 1;
+}
+
+static int try_format_kick(const char *line, char *out, size_t out_size) {
+    char kicker[128];
+    const char *p = skip_irc_tags_and_prefix(line, kicker, sizeof(kicker));
+    if (!p || strncmp(p, "KICK ", 5) != 0) {
+        return 0;
+    }
+
+    p += 5;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '\0') {
+        return 0;
+    }
+
+    char channel[128];
+    size_t clen = 0;
+    while (p[clen] != '\0' && p[clen] != ' ' && clen < sizeof(channel) - 1) {
+        clen++;
+    }
+    if (clen == 0) {
+        return 0;
+    }
+    memcpy(channel, p, clen);
+    channel[clen] = '\0';
+
+    p += clen;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '\0') {
+        return 0;
+    }
+
+    char kicked[128];
+    size_t klen = 0;
+    while (p[klen] != '\0' && p[klen] != ' ' && klen < sizeof(kicked) - 1) {
+        klen++;
+    }
+    if (klen == 0) {
+        return 0;
+    }
+    memcpy(kicked, p, klen);
+    kicked[klen] = '\0';
+
+    p += klen;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == ':') {
+        p++;
+    }
+
+    const char *reason = (*p != '\0') ? p : "Kicked";
+    snprintf(out, out_size, "--> %s * %s was kicked by %s (%s)",
+             channel, kicked, kicker, reason);
+    return 1;
+}
+
 static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
     size_t len = strlen(line);
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
@@ -1082,12 +1076,14 @@ static void handle_irc_line(SOCKET sock, WINDOW *chat_win, char *line) {
     }
 
     char formatted[1024];
-    const char *display = line;
-    if (try_format_privmsg(line, formatted, sizeof(formatted))) {
-        display = formatted;
-    } else {
+    const char *display = formatted;
+    if (!try_format_privmsg(line, formatted, sizeof(formatted)) &&
+        !try_format_join(line, formatted, sizeof(formatted)) &&
+        !try_format_part(line, formatted, sizeof(formatted)) &&
+        !try_format_quit(line, formatted, sizeof(formatted)) &&
+        !try_format_nick(line, formatted, sizeof(formatted)) &&
+        !try_format_kick(line, formatted, sizeof(formatted))) {
         snprintf(formatted, sizeof(formatted), "--> %s", line);
-        display = formatted;
     }
 
     append_chat_line(chat_win, PAIR_CHAT, display);
@@ -1124,7 +1120,7 @@ static void send_privmsg_chunked(SOCKET sock, WINDOW *chat_win,
         int chunk_len = rem;
 
         if (rem > max_msg_bytes) {
-            int cut = utf8_floor_boundary(text + pos, rem, max_msg_bytes);
+            int cut = max_msg_bytes;
             int last_space = -1;
             for (int i = cut - 1; i > 0; i--) {
                 if (text[pos + i] == ' ') {
@@ -1330,11 +1326,7 @@ static int handle_user_input(SOCKET sock, WINDOW *chat_win,
 }
 
 int main(int argc, char *argv[]) {
-    if (!setlocale(LC_ALL, ".UTF-8")) {
-        setlocale(LC_ALL, "");
-    }
-    SetConsoleCP(CP_UTF8);
-    SetConsoleOutputCP(CP_UTF8);
+    setlocale(LC_ALL, "C");
 
     srand((unsigned int)time(NULL));
     generate_default_nick(nick_buf, sizeof(nick_buf));
@@ -1421,7 +1413,6 @@ int main(int argc, char *argv[]) {
     char input_buf[INPUT_BUF_SIZE] = {0};
     int input_len = 0;
     int input_cursor = 0;
-    unsigned int pending_high_surrogate = 0;
     InputHistory input_hist;
     input_history_init(&input_hist);
     memset(&send_q, 0, sizeof(send_q));
@@ -1530,17 +1521,9 @@ int main(int argc, char *argv[]) {
             }
         }
 
-#ifdef PDC_WIDE
-        wint_t wch = 0;
-        int rc = wget_wch(input_win, &wch);
-        if (rc != ERR) {
-            int is_key = (rc == KEY_CODE_YES);
-            int ch = (int)wch;
-#else
         int ch = wgetch(input_win);
         if (ch != ERR) {
             int is_key = (ch >= KEY_MIN);
-#endif
             if (is_key && ch == KEY_RESIZE) {
                 handle_window_resize(&chat_win, &input_win, &max_y, &max_x,
                                      input_buf, input_len, input_cursor);
@@ -1569,7 +1552,6 @@ int main(int argc, char *argv[]) {
 
             int dirty = 0;
             if (!is_key && (ch == '\n' || ch == '\r')) {
-                pending_high_surrogate = 0;
                 if (input_len > 0) {
                     int should_quit = handle_user_input(sock, chat_win, &input_hist, input_buf);
                     input_len = 0;
@@ -1590,12 +1572,12 @@ int main(int argc, char *argv[]) {
                 }
             } else if (is_key && ch == KEY_LEFT) {
                 if (input_cursor > 0) {
-                    input_cursor = utf8_prev_index(input_buf, input_cursor);
+                    input_cursor--;
                     dirty = 1;
                 }
             } else if (is_key && ch == KEY_RIGHT) {
                 if (input_cursor < input_len) {
-                    input_cursor = utf8_next_index(input_buf, input_len, input_cursor);
+                    input_cursor++;
                     dirty = 1;
                 }
             } else if (is_key && ch == KEY_HOME) {
@@ -1610,58 +1592,33 @@ int main(int argc, char *argv[]) {
                 }
             } else if (is_key && ch == KEY_DC) {
                 if (input_cursor < input_len) {
-                    int next_pos = utf8_next_index(input_buf, input_len, input_cursor);
-                    int del_len = next_pos - input_cursor;
                     memmove(&input_buf[input_cursor],
-                            &input_buf[next_pos],
-                            (size_t)(input_len - next_pos + 1));
-                    input_len -= del_len;
+                            &input_buf[input_cursor + 1],
+                            (size_t)(input_len - input_cursor));
+                    input_len--;
                     input_hist.pos = -1;
                     dirty = 1;
                 }
             } else if ((!is_key && (ch == 127 || ch == 8)) || (is_key && ch == KEY_BACKSPACE)) {
                 if (input_cursor > 0) {
-                    int prev_pos = utf8_prev_index(input_buf, input_cursor);
-                    int del_len = input_cursor - prev_pos;
-                    memmove(&input_buf[prev_pos],
+                    memmove(&input_buf[input_cursor - 1],
                             &input_buf[input_cursor],
                             (size_t)(input_len - input_cursor + 1));
-                    input_cursor = prev_pos;
-                    input_len -= del_len;
+                    input_cursor--;
+                    input_len--;
                     input_hist.pos = -1;
                     dirty = 1;
                 }
-            } else if (!is_key && ch >= 32) {
-                unsigned int ucp = (unsigned int)ch;
-                unsigned int final_cp = 0;
-
-                /* Combine UTF-16 surrogate pairs for non-BMP emojis (> U+FFFF) */
-                if (ucp >= 0xD800 && ucp <= 0xDBFF) {
-                    pending_high_surrogate = ucp;
-                } else if (ucp >= 0xDC00 && ucp <= 0xDFFF) {
-                    if (pending_high_surrogate != 0) {
-                        final_cp = 0x10000 +
-                                   (((pending_high_surrogate - 0xD800) << 10) | (ucp - 0xDC00));
-                        pending_high_surrogate = 0;
-                    }
-                } else {
-                    pending_high_surrogate = 0;
-                    final_cp = ucp;
-                }
-
-                if (final_cp != 0) {
-                    char enc[4];
-                    int enc_len = utf8_encode_cp(final_cp, enc);
-                    if (enc_len > 0 && input_len + enc_len < INPUT_BUF_SIZE - 1) {
-                        memmove(&input_buf[input_cursor + enc_len],
-                                &input_buf[input_cursor],
-                                (size_t)(input_len - input_cursor + 1));
-                        memcpy(&input_buf[input_cursor], enc, (size_t)enc_len);
-                        input_cursor += enc_len;
-                        input_len += enc_len;
-                        input_hist.pos = -1;
-                        dirty = 1;
-                    }
+            } else if (!is_key && ascii_is_printable((unsigned char)ch)) {
+                if (input_len + 1 < INPUT_BUF_SIZE - 1) {
+                    memmove(&input_buf[input_cursor + 1],
+                            &input_buf[input_cursor],
+                            (size_t)(input_len - input_cursor + 1));
+                    input_buf[input_cursor] = (char)ch;
+                    input_cursor++;
+                    input_len++;
+                    input_hist.pos = -1;
+                    dirty = 1;
                 }
             }
 
