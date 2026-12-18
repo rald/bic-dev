@@ -11,6 +11,7 @@
 #include <time.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+
 #define BIC_VERSION "0.1.0"
 #define MAX_HIST 1024
 #define MAX_WRAP 8192
@@ -21,18 +22,25 @@
 #define IRC_PAY (IRC_LINE - 2)
 #define NAMES_MAX 512
 #define NICK_TOK 128
+
 enum { P_CHAT = 1, P_IN, P_SELF, P_STAT };
+
 typedef struct { char t[1024]; short p; } Entry;
 typedef struct { char t[512]; short p; } WLine;
 typedef struct { char e[IH_MAX][IN_SZ], draft[IN_SZ]; int cnt, start, pos, dlen; } IHist;
 typedef struct { char b[SEND_SZ]; int len; } SQ;
+
+/* Connection & UI state */
 static const char *srv = "irc.libera.chat", *prt = "6667", *pass = NULL;
 static char nbuf[32] = "bic-user-0000", tbuf[128] = "";
 static const char *nick = nbuf, *chan = tbuf, *u_buf = "";
 static Entry hbuf[MAX_HIST]; static int hcnt, hstart;
 static WLine wbuf[MAX_WRAP]; static int wcnt, soff;
 static WINDOW *u_in; static int u_mx = 80, u_len, u_cur, u_sc;
-static SQ sq; static char nchan[128], nnicks[NAMES_MAX][NICK_TOK]; static int ncnt;
+static SQ sq;
+static char nchan[128], nnicks[NAMES_MAX][NICK_TOK]; static int ncnt;
+
+/* String & input helpers */
 static int is_asc(unsigned char c) { return c >= 0x20 && c <= 0x7E; }
 static int is_word_ch(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -57,7 +65,60 @@ static int tok_cpy(const char *p, char *o, size_t n, size_t *olen) {
     if (olen) *olen = k;
     return 1;
 }
-static void set_str(char *dst, size_t n, const char *s, const char **alias) { if (s && *s) { snprintf(dst, n, "%s", s); if (alias) *alias = dst; } }
+static void set_str(char *dst, size_t n, const char *s, const char **alias) {
+    if (s && *s) { snprintf(dst, n, "%s", s); if (alias) *alias = dst; }
+}
+static void sanitize(const char *s, char *d, size_t n) {
+    size_t j = 0; if (!d || !n) return;
+    for (size_t i = 0; s && s[i] && j + 1 < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x03) {
+            i++; int f = 0;
+            while (f < 2 && s[i] >= '0' && s[i] <= '9') { i++; f++; }
+            if (f && s[i] == ',' && s[i + 1] >= '0' && s[i + 1] <= '9') {
+                i++; int b = 0; while (b < 2 && s[i] >= '0' && s[i] <= '9') { i++; b++; }
+            }
+            i--; continue;
+        }
+        d[j++] = (c == '\t') ? ' ' : (is_asc(c) ? (char)c : '?');
+    }
+    d[j] = '\0';
+}
+
+/* Now-playing reader (%TEMP%\bmp.txt) */
+static int read_now_playing(char *dst, size_t n) {
+    if (!dst || n < 2) return 0;
+    char dir[MAX_PATH] = {0}, path[MAX_PATH * 2] = {0};
+    DWORD dl = GetTempPathA(sizeof(dir), dir);
+    if (dl > 0 && dl < sizeof(dir)) {
+        snprintf(path, sizeof(path), "%sbmp.txt", dir);
+    } else {
+        const char *env_temp = getenv("TEMP");
+        if (!env_temp || !*env_temp) return 0;
+        size_t el = strlen(env_temp);
+        char sep = (env_temp[el - 1] == '\\' || env_temp[el - 1] == '/') ? '\0' : '\\';
+        snprintf(path, sizeof(path), "%s%c%s", env_temp, sep ? sep : ' ', "bmp.txt");
+        if (!sep) snprintf(path, sizeof(path), "%sbmp.txt", env_temp);
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    char raw[512] = {0};
+    char *ok = fgets(raw, sizeof(raw), fp);
+    fclose(fp);
+    if (!ok) return 0;
+
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == '\r' || raw[len - 1] == '\n')) raw[--len] = '\0';
+    raw[len] = '\0';
+
+    const char *p = sp_skip(raw);
+    if (!*p) return 0;
+    sanitize(p, dst, n);
+    return dst[0] != '\0';
+}
+
+/* Console & curses layout helpers */
 static void query_win_size(int *rows, int *cols) {
     HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE); CONSOLE_SCREEN_BUFFER_INFO cs;
     if (ho != INVALID_HANDLE_VALUE && ho && GetConsoleScreenBufferInfo(ho, &cs)) {
@@ -69,6 +130,7 @@ static void query_win_size(int *rows, int *cols) {
 static int wrap_w(WINDOW *w) { int y = 0, x = 0; if (!w) return 78; getmaxyx(w, y, x); (void)y; return x > 4 ? x - 2 : 2; }
 static int vis_rows(WINDOW *w) { int y = 0, x = 0; if (!w) return 1; getmaxyx(w, y, x); (void)x; int r = soff > 0 ? y - 1 : y; return r > 1 ? r : 1; }
 static int max_soff(WINDOW *w) { int m = wcnt - vis_rows(w); return m > 0 ? m : 0; }
+
 static void push_wrap(short p, const char *s, int len) {
     if (len < 0) len = 0;
     if (len >= (int)sizeof(wbuf[0].t)) len = (int)sizeof(wbuf[0].t) - 1;
@@ -100,22 +162,7 @@ static void rec_hist(short p, const char *t, WINDOW *w) {
     int add = wcnt - prev; if (add < 1) add = 1;
     if (soff > 0) { soff += add; if (soff >= wcnt) soff = wcnt > 0 ? wcnt - 1 : 0; }
 }
-static void sanitize(const char *s, char *d, size_t n) {
-    size_t j = 0; if (!d || !n) return;
-    for (size_t i = 0; s && s[i] && j + 1 < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == 0x03) {
-            i++; int f = 0;
-            while (f < 2 && s[i] >= '0' && s[i] <= '9') { i++; f++; }
-            if (f && s[i] == ',' && s[i + 1] >= '0' && s[i + 1] <= '9') {
-                i++; int b = 0; while (b < 2 && s[i] >= '0' && s[i] <= '9') { i++; b++; }
-            }
-            i--; continue;
-        }
-        d[j++] = (c == '\t') ? ' ' : (is_asc(c) ? (char)c : '?');
-    }
-    d[j] = '\0';
-}
+
 static void draw_in(WINDOW *w, int mx, const char *b, int len, int cur) {
     if (!w || mx <= 0) return;
     if (cur < 0) cur = 0;
@@ -219,6 +266,8 @@ static int step_hist(IHist *h, int dir, char *b, int *len, int *cur) {
     }
     *len = (int)strlen(b); *cur = *len; return 1;
 }
+
+/* Network & IRC protocol */
 static int flush_q(SOCKET s, WINDOW *w) {
     while (sq.len > 0) {
         int n = send(s, sq.b, sq.len, 0);
@@ -388,7 +437,7 @@ static void send_pm(SOCKET s, WINDOW *w, const char *dst, const char *txt, int p
     while (pos < tot) {
         int cut = tot - pos > maxm ? maxm : tot - pos;
         if (tot - pos > maxm) for (int i = cut - 1; i > 0; i--) if (txt[pos + i] == ' ') { cut = i; break; }
-        char part[IRC_PAY + 1], wire[IRC_PAY + 1], lo[1280], ts[32];
+        char part[IRC_PAY + 1], wire[IRC_LINE + 1], lo[1280], ts[32];
         memcpy(part, txt + pos, (size_t)cut); part[cut] = '\0';
         snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", dst, part); send_raw(s, w, wire);
         fmt_ts(ts, sizeof(ts));
@@ -397,7 +446,21 @@ static void send_pm(SOCKET s, WINDOW *w, const char *dst, const char *txt, int p
         add_line(w, P_SELF, lo); pos += cut; while (pos < tot && txt[pos] == ' ') pos++;
     }
 }
+
+/* Command dispatch */
 static int on_cmd(SOCKET s, WINDOW *w, const char *c) {
+    if (!strcmp(c, "b") || !strncmp(c, "b ", 2)) {
+        if (!*chan) { add_stat(w, "[No active target; use :j #channel or :s target]"); return 0; }
+        char now_playing[512];
+        if (!read_now_playing(now_playing, sizeof(now_playing))) {
+            add_stat(w, "[NowPlaying unavailable: %%TEMP%%\\bmp.txt missing or empty]");
+            return 0;
+        }
+        char msg[600];
+        snprintf(msg, sizeof(msg), "is now listening to %s", now_playing);
+        send_pm(s, w, chan, msg, 0);
+        return 0;
+    }
     if (!strcmp(c, "c") || !strncmp(c, "c ", 2)) { clear_chat(w); return 0; }
     if (!strncmp(c, "j ", 2)) {
         const char *a = sp_skip(c + 2);
@@ -432,6 +495,7 @@ static int on_cmd(SOCKET s, WINDOW *w, const char *c) {
     snprintf(ro, sizeof(ro), "<-- %s %s", ts, c); add_line(w, P_SELF, ro);
     return 0;
 }
+
 static void term_exit_home(void) {
     HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE); CONSOLE_SCREEN_BUFFER_INFO cs; COORD h = {0, 0}; DWORD n = 0;
     if (ho != INVALID_HANDLE_VALUE && ho && GetConsoleScreenBufferInfo(ho, &cs)) {
@@ -442,6 +506,7 @@ static void term_exit_home(void) {
     }
     printf("\x1b[2J\x1b[H"); fflush(stdout);
 }
+
 int main(int argc, char *argv[]) {
     setlocale(LC_ALL, "C"); srand((unsigned)time(NULL));
     snprintf(nbuf, sizeof(nbuf), "bic-user-%04X", (unsigned)(rand() & 0xFFFF));
