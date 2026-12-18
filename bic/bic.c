@@ -31,9 +31,23 @@ static char nbuf[32] = "bic-user-0000", tbuf[128] = "";
 static const char *nick = nbuf, *chan = tbuf, *u_buf = "";
 static Entry hbuf[MAX_HIST]; static int hcnt, hstart;
 static WLine wbuf[MAX_WRAP]; static int wcnt, soff;
-static WINDOW *u_in; static int u_mx = 80, u_len, u_cur;
+static WINDOW *u_in; static int u_mx = 80, u_len, u_cur, u_sc;
 static SQ sq; static char nchan[128], nnicks[NAMES_MAX][NICK_TOK]; static int ncnt;
 static int is_asc(unsigned char c) { return c >= 0x20 && c <= 0x7E; }
+static int is_word_ch(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+static int word_left(const char *b, int cur) {
+    while (cur > 0 && !is_word_ch((unsigned char)b[cur - 1])) cur--;
+    while (cur > 0 &&  is_word_ch((unsigned char)b[cur - 1])) cur--;
+    return cur;
+}
+static int word_right(const char *b, int len, int cur) {
+    while (cur < len &&  is_word_ch((unsigned char)b[cur])) cur++;
+    while (cur < len && !is_word_ch((unsigned char)b[cur])) cur++;
+    return cur;
+}
 static const char *sp_skip(const char *p) { while (p && *p == ' ') p++; return p; }
 static int tok_cpy(const char *p, char *o, size_t n, size_t *olen) {
     size_t k = 0;
@@ -104,18 +118,44 @@ static void sanitize(const char *s, char *d, size_t n) {
 }
 static void draw_in(WINDOW *w, int mx, const char *b, int len, int cur) {
     if (!w || mx <= 0) return;
-    if (has_colors()) { wbkgd(w, COLOR_PAIR(P_IN)); werase(w); wattron(w, COLOR_PAIR(P_IN)); mvwhline(w, 0, 0, ' ', mx); }
-    else werase(w);
-    touchwin(w); if (cur < 0) cur = 0; if (cur > len) cur = len;
-    const char *pr = "> "; int pl = 2;
-    if (mx <= pl) { mvwaddnstr(w, 0, 0, pr, mx); wmove(w, 0, mx - 1); wnoutrefresh(w); doupdate(); return; }
-    mvwaddnstr(w, 0, 0, pr, pl);
-    int av = mx - pl, sc = cur >= av ? cur - av + 1 : 0, vis = len - sc;
+    if (cur < 0) cur = 0;
+    if (cur > len) cur = len;
+
+    const char *pr = "> ";
+    int pl = 2;
+    if (mx <= pl) {
+        if (has_colors()) wattron(w, COLOR_PAIR(P_IN));
+        mvwaddnstr(w, 0, 0, pr, mx);
+        if (has_colors()) wattroff(w, COLOR_PAIR(P_IN));
+        wmove(w, 0, mx - 1);
+        wnoutrefresh(w);
+        doupdate();
+        return;
+    }
+
+    int av = mx - pl;
+    if (cur < u_sc) u_sc = cur;
+    if (cur >= u_sc + av) u_sc = cur - av + 1;
+    if (len < av) u_sc = 0;
+    else if (u_sc > len - av + 1) u_sc = len - av + 1;
+    if (u_sc < 0) u_sc = 0;
+
+    int vis = len - u_sc;
     if (vis > av) vis = av;
-    if (vis > 0) mvwaddnstr(w, 0, pl, b + sc, vis);
-    int cc = pl + cur - sc; if (cc < pl) cc = pl; if (cc >= mx) cc = mx - 1;
+
+    if (has_colors()) wattron(w, COLOR_PAIR(P_IN));
+    mvwaddnstr(w, 0, 0, pr, pl);
+    if (vis > 0) mvwaddnstr(w, 0, pl, b + u_sc, vis);
+    if (vis < av) mvwhline(w, 0, pl + vis, ' ', av - vis);
     if (has_colors()) wattroff(w, COLOR_PAIR(P_IN));
-    wmove(w, 0, cc); wnoutrefresh(w); doupdate();
+
+    int cc = pl + cur - u_sc;
+    if (cc < pl) cc = pl;
+    if (cc >= mx) cc = mx - 1;
+    curs_set(1);
+    wmove(w, 0, cc);
+    wnoutrefresh(w);
+    doupdate();
 }
 static void render_chat(WINDOW *w) {
     if (!w) return;
@@ -161,8 +201,7 @@ static void on_resize(WINDOW **cw, WINDOW **iw, int *my, int *mx, const char *b,
     u_in = *iw; u_mx = *mx; scrollok(*cw, FALSE); keypad(*iw, TRUE); nodelay(*iw, TRUE);
     if (has_colors()) { wbkgd(*cw, COLOR_PAIR(P_CHAT)); wbkgd(*iw, COLOR_PAIR(P_IN)); }
     werase(*cw); werase(*iw);
-    char n[64]; snprintf(n, sizeof(n), "[Resized to %dx%d]", *mx, *my);
-    rec_hist(P_STAT, n, *cw); rebuild_wrap(*cw); render_chat(*cw); draw_in(*iw, *mx, b, l, c);
+    rebuild_wrap(*cw); render_chat(*cw); draw_in(*iw, *mx, b, l, c);
 }
 static int step_hist(IHist *h, int dir, char *b, int *len, int *cur) {
     if (dir > 0) {
@@ -280,10 +319,30 @@ static int handle_names(WINDOW *w, const char *line) {
     }
     return 0;
 }
+static void fmt_ts(char *dst, size_t n) {
+    time_t now = time(NULL);
+    struct tm *tmv = NULL;
+#if defined(_WIN32)
+    tmv = localtime(&now);
+    if (!tmv) { snprintf(dst, n, "[??:??:?? ??]"); return; }
+    strftime(dst, n, "[%I:%M:%S %p]", tmv);
+#else
+    struct tm local_tm;
+    if (!localtime_r(&now, &local_tm)) { snprintf(dst, n, "[??:??:?? ??]"); return; }
+    strftime(dst, n, "[%I:%M:%S %p]", &local_tm);
+#endif
+}
 static void handle_irc(SOCKET s, WINDOW *w, char *line) {
     size_t l = strlen(line);
     while (l && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
     if (!l || handle_names(w, line)) return;
+    if (!strncmp(line, "PING ", 5)) {
+        char pg[1040];
+        snprintf(pg, sizeof(pg), "PONG %s", line + 5);
+        send_raw(s, w, pg);
+        return;
+    }
+    char ts[32]; fmt_ts(ts, sizeof(ts));
     char snd[128], out[1024], c1[128], c2[128]; size_t k1 = 0, k2 = 0;
     const char *p = strip_pfx(line, snd, sizeof(snd));
     if (p && !strncmp(p, "PRIVMSG ", 8)) {
@@ -291,40 +350,35 @@ static void handle_irc(SOCKET s, WINDOW *w, char *line) {
         if (te && (size_t)(te - arg) < sizeof(c1)) {
             size_t tl = (size_t)(te - arg); memcpy(c1, arg, tl); c1[tl] = '\0';
             const char *m = sp_skip(te + 1); if (*m == ':') m++;
-            snprintf(out, sizeof(out), "--> %s <%s> %s", c1[0] == '#' ? c1 : nick, snd, m);
-        } else snprintf(out, sizeof(out), "--> %s", line);
+            snprintf(out, sizeof(out), "--> %s %s <%s> %s", ts, c1[0] == '#' ? c1 : nick, snd, m);
+        } else snprintf(out, sizeof(out), "--> %s %s", ts, line);
     } else if (p && !strncmp(p, "JOIN ", 5)) {
         const char *a = sp_skip(p + 5); if (*a == ':') a++;
-        if (tok_cpy(a, c1, sizeof(c1), NULL)) snprintf(out, sizeof(out), "--> %s * %s has joined", c1, snd);
-        else snprintf(out, sizeof(out), "--> %s", line);
+        if (tok_cpy(a, c1, sizeof(c1), NULL)) snprintf(out, sizeof(out), "--> %s %s * %s has joined", ts, c1, snd);
+        else snprintf(out, sizeof(out), "--> %s %s", ts, line);
     } else if (p && !strncmp(p, "PART ", 5)) {
         const char *a = sp_skip(p + 5); if (*a == ':') a++;
         if (tok_cpy(a, c1, sizeof(c1), &k1)) {
             const char *r = sp_skip(a + k1); if (*r == ':') r++;
-            snprintf(out, sizeof(out), "--> %s * %s has left (%s)", c1, snd, *r ? r : "Left");
-        } else snprintf(out, sizeof(out), "--> %s", line);
+            snprintf(out, sizeof(out), "--> %s %s * %s has left (%s)", ts, c1, snd, *r ? r : "Left");
+        } else snprintf(out, sizeof(out), "--> %s %s", ts, line);
     } else if (p && !strncmp(p, "QUIT", 4) && (!p[4] || p[4] == ' ')) {
         const char *r = sp_skip(p + 4); if (*r == ':') r++;
-        snprintf(out, sizeof(out), "--> * %s has quit (%s)", snd, *r ? r : "Quit");
+        snprintf(out, sizeof(out), "--> %s * %s has quit (%s)", ts, snd, *r ? r : "Quit");
     } else if (p && !strncmp(p, "NICK", 4) && (!p[4] || p[4] == ' ')) {
         const char *a = sp_skip(p + 4); if (*a == ':') a++;
         if (tok_cpy(a, c1, sizeof(c1), NULL)) {
             if (!strcmp(snd, nick)) set_str(nbuf, sizeof(nbuf), c1, &nick);
-            snprintf(out, sizeof(out), "--> * %s is now known as %s", snd, c1);
-        } else snprintf(out, sizeof(out), "--> %s", line);
+            snprintf(out, sizeof(out), "--> %s * %s is now known as %s", ts, snd, c1);
+        } else snprintf(out, sizeof(out), "--> %s %s", ts, line);
     } else if (p && !strncmp(p, "KICK ", 5)) {
         const char *a = sp_skip(p + 5);
         if (tok_cpy(a, c1, sizeof(c1), &k1) && tok_cpy(sp_skip(a + k1), c2, sizeof(c2), &k2)) {
             const char *r = sp_skip(sp_skip(a + k1) + k2); if (*r == ':') r++;
-            snprintf(out, sizeof(out), "--> %s * %s was kicked by %s (%s)", c1, c2, snd, *r ? r : "Kicked");
-        } else snprintf(out, sizeof(out), "--> %s", line);
-    } else snprintf(out, sizeof(out), "--> %s", line);
+            snprintf(out, sizeof(out), "--> %s %s * %s was kicked by %s (%s)", ts, c1, c2, snd, *r ? r : "Kicked");
+        } else snprintf(out, sizeof(out), "--> %s %s", ts, line);
+    } else snprintf(out, sizeof(out), "--> %s %s", ts, line);
     add_line(w, P_CHAT, out);
-    if (!strncmp(line, "PING ", 5)) {
-        char pg[1040], po[1060];
-        snprintf(pg, sizeof(pg), "PONG %s", line + 5); send_raw(s, w, pg);
-        snprintf(po, sizeof(po), "<-- %s", pg); add_line(w, P_SELF, po);
-    }
 }
 static void send_pm(SOCKET s, WINDOW *w, const char *dst, const char *txt, int pm) {
     if (!dst || !*dst || !txt || !*txt) return;
@@ -334,11 +388,12 @@ static void send_pm(SOCKET s, WINDOW *w, const char *dst, const char *txt, int p
     while (pos < tot) {
         int cut = tot - pos > maxm ? maxm : tot - pos;
         if (tot - pos > maxm) for (int i = cut - 1; i > 0; i--) if (txt[pos + i] == ' ') { cut = i; break; }
-        char part[IRC_PAY + 1], wire[IRC_PAY + 1], lo[1280];
+        char part[IRC_PAY + 1], wire[IRC_PAY + 1], lo[1280], ts[32];
         memcpy(part, txt + pos, (size_t)cut); part[cut] = '\0';
         snprintf(wire, sizeof(wire), "PRIVMSG %s :%s", dst, part); send_raw(s, w, wire);
-        if (pm) snprintf(lo, sizeof(lo), "<-- %s -> %s: %s", nick, dst, part);
-        else snprintf(lo, sizeof(lo), "<-- %s <%s> %s", chan, nick, part);
+        fmt_ts(ts, sizeof(ts));
+        if (pm) snprintf(lo, sizeof(lo), "<-- %s %s -> %s: %s", ts, nick, dst, part);
+        else snprintf(lo, sizeof(lo), "<-- %s %s <%s> %s", ts, chan, nick, part);
         add_line(w, P_SELF, lo); pos += cut; while (pos < tot && txt[pos] == ' ') pos++;
     }
 }
@@ -372,7 +427,9 @@ static int on_cmd(SOCKET s, WINDOW *w, const char *c) {
         char wr[320]; snprintf(wr, sizeof(wr), "QUIT :%s", *r ? r : "Leaving");
         send_raw(s, w, wr); flush_q(s, w); return 1;
     }
-    send_raw(s, w, c); char ro[1060]; snprintf(ro, sizeof(ro), "<-- %s", c); add_line(w, P_SELF, ro);
+    send_raw(s, w, c);
+    char ts[32], ro[1100]; fmt_ts(ts, sizeof(ts));
+    snprintf(ro, sizeof(ro), "<-- %s %s", ts, c); add_line(w, P_SELF, ro);
     return 0;
 }
 static void term_exit_home(void) {
@@ -404,7 +461,7 @@ int main(int argc, char *argv[]) {
         freeaddrinfo(res); if (sock != INVALID_SOCKET) closesocket(sock); WSACleanup(); return 1;
     }
     freeaddrinfo(res);
-    initscr(); cbreak(); noecho(); nodelay(stdscr, TRUE);
+    initscr(); cbreak(); noecho(); curs_set(1); nodelay(stdscr, TRUE);
     int my = 0, mx = 0; query_win_size(&my, &mx);
     if (my < 2 || mx < 1) { endwin(); closesocket(sock); WSACleanup(); return 1; }
     resize_term(my, mx); getmaxyx(stdscr, my, mx);
@@ -418,7 +475,7 @@ int main(int argc, char *argv[]) {
     }
     char ibuf[IN_SZ] = {0}, rbuf[512], lbuf[IRC_LINE + 1] = {0};
     int ilen = 0, icur = 0, llen = 0; IHist ih = {.pos = -1}; memset(&sq, 0, sizeof(sq));
-    u_in = iw; u_mx = mx; u_buf = ibuf; u_len = ilen; u_cur = icur;
+    u_in = iw; u_mx = mx; u_buf = ibuf; u_len = ilen; u_cur = icur; u_sc = 0;
     add_stat(cw, "Connected to %s:%s as %s", srv, prt, nick); draw_in(iw, mx, ibuf, ilen, icur);
     u_long nb = 1; ioctlsocket(sock, FIONBIO, &nb); char reg[1024];
     int rp = pass && *pass ? snprintf(reg, sizeof(reg), "PASS %s\r\n", pass) : 0;
@@ -449,40 +506,108 @@ int main(int argc, char *argv[]) {
                 }
             } else if (!b || WSAGetLastError() != WSAEWOULDBLOCK) { add_stat(cw, "[Disconnected from server]"); break; }
         }
-        int ch = wgetch(iw); if (ch == ERR) continue;
-        if (ch == KEY_RESIZE) { on_resize(&cw, &iw, &my, &mx, ibuf, ilen, icur); continue; }
-        if (ch == KEY_PPAGE || ch == KEY_NPAGE) {
-            int st = vis_rows(cw) - 1;
-            soff += (ch == KEY_PPAGE) ? (st > 0 ? st : 1) : -(st > 0 ? st : 1);
-            if (soff < 0) soff = 0;
-            if (soff > max_soff(cw)) soff = max_soff(cw);
-            clearok(curscr, TRUE); touchwin(cw); render_chat(cw); touchwin(iw); draw_in(iw, mx, ibuf, ilen, icur);
-            continue;
-        }
-        int d = 0;
-        if (ch == '\n' || ch == '\r') {
-            if (ilen > 0) {
-                soff = 0;
-                if (!ih.cnt || strcmp(ih.e[(ih.start + ih.cnt - 1) % IH_MAX], ibuf)) {
-                    int idx = ih.cnt < IH_MAX ? (ih.start + ih.cnt++) % IH_MAX : (ih.start = (ih.start + 1) % IH_MAX, (ih.start + IH_MAX - 1) % IH_MAX);
-                    snprintf(ih.e[idx], IN_SZ, "%s", ibuf);
-                }
-                ih.pos = -1;
-                const char *cmd = ibuf[0] == ':' ? ibuf + 1 : NULL;
-                while (cmd && (*cmd == ' ' || *cmd == '\t')) cmd++;
-                int q = cmd ? (*cmd ? on_cmd(sock, cw, cmd) : (render_chat(cw), doupdate(), 0))
-                    : (*chan ? (send_pm(sock, cw, chan, ibuf, 0), 0)
-                             : (add_stat(cw, "[No active target; use :j #channel or :s target]"), 0));
-                ilen = icur = ibuf[0] = 0; if (q) break;
+        int d = 0, quit = 0, ch;
+        while ((ch = wgetch(iw)) != ERR) {
+            if (ch == KEY_RESIZE) {
+                on_resize(&cw, &iw, &my, &mx, ibuf, ilen, icur);
+                d = 0;
+                continue;
             }
-            d = 1;
-        } else if (ch == KEY_UP) d = step_hist(&ih, 1, ibuf, &ilen, &icur);
-        else if (ch == KEY_DOWN) d = step_hist(&ih, -1, ibuf, &ilen, &icur);
-        else if (ch == KEY_LEFT && icur > 0) { icur--; d = 1; } else if (ch == KEY_RIGHT && icur < ilen) { icur++; d = 1; }
-        else if (ch == KEY_HOME && icur) { icur = 0; d = 1; } else if (ch == KEY_END && icur != ilen) { icur = ilen; d = 1; }
-        else if (ch == KEY_DC && icur < ilen) { memmove(ibuf + icur, ibuf + icur + 1, (size_t)(ilen-- - icur)); ih.pos = -1; d = 1; }
-        else if ((ch == 127 || ch == 8 || ch == KEY_BACKSPACE) && icur > 0) { memmove(ibuf + icur - 1, ibuf + icur, (size_t)(ilen-- - icur + 1)); icur--; ih.pos = -1; d = 1; }
-        else if (ch < KEY_MIN && is_asc((unsigned char)ch) && ilen + 1 < IN_SZ - 1) { memmove(ibuf + icur + 1, ibuf + icur, (size_t)(ilen++ - icur + 1)); ibuf[icur++] = (char)ch; ih.pos = -1; d = 1; }
+            if (ch == KEY_PPAGE || ch == KEY_NPAGE) {
+                int st = vis_rows(cw) - 1;
+                soff += (ch == KEY_PPAGE) ? (st > 0 ? st : 1) : -(st > 0 ? st : 1);
+                if (soff < 0) soff = 0;
+                if (soff > max_soff(cw)) soff = max_soff(cw);
+                clearok(curscr, TRUE); touchwin(cw); render_chat(cw);
+                touchwin(iw); d = 1;
+                continue;
+            }
+            if (ch == '\n' || ch == '\r') {
+                if (ilen > 0) {
+                    soff = 0;
+                    if (!ih.cnt || strcmp(ih.e[(ih.start + ih.cnt - 1) % IH_MAX], ibuf)) {
+                        int idx = ih.cnt < IH_MAX
+                            ? (ih.start + ih.cnt++) % IH_MAX
+                            : (ih.start = (ih.start + 1) % IH_MAX, (ih.start + IH_MAX - 1) % IH_MAX);
+                        snprintf(ih.e[idx], IN_SZ, "%s", ibuf);
+                    }
+                    ih.pos = -1;
+                    const char *cmd = ibuf[0] == ':' ? ibuf + 1 : NULL;
+                    while (cmd && (*cmd == ' ' || *cmd == '\t')) cmd++;
+                    int q = cmd
+                        ? (*cmd ? on_cmd(sock, cw, cmd) : (render_chat(cw), doupdate(), 0))
+                        : (*chan ? (send_pm(sock, cw, chan, ibuf, 0), 0)
+                                 : (add_stat(cw, "[No active target; use :j #channel or :s target]"), 0));
+                    ilen = icur = u_sc = ibuf[0] = 0;
+                    if (q) { quit = 1; break; }
+                }
+                d = 1;
+            } else if (ch == KEY_UP) {
+                d |= step_hist(&ih, 1, ibuf, &ilen, &icur);
+            } else if (ch == KEY_DOWN) {
+                d |= step_hist(&ih, -1, ibuf, &ilen, &icur);
+            } else if (ch == KEY_LEFT) {
+                if (icur > 0) { icur--; d = 1; }
+            } else if (ch == KEY_RIGHT) {
+                if (icur < ilen) { icur++; d = 1; }
+#ifdef CTL_LEFT
+            } else if (ch == CTL_LEFT) {
+                int nc = word_left(ibuf, icur);
+                if (nc != icur) { icur = nc; d = 1; }
+#endif
+#ifdef CTL_RIGHT
+            } else if (ch == CTL_RIGHT) {
+                int nc = word_right(ibuf, ilen, icur);
+                if (nc != icur) { icur = nc; d = 1; }
+#endif
+            } else if (ch == KEY_HOME || ch == 1) {
+                if (icur != 0) { icur = 0; d = 1; }
+            } else if (ch == KEY_END || ch == 5) {
+                if (icur != ilen) { icur = ilen; d = 1; }
+            } else if (ch == 21) {
+                if (icur > 0) {
+                    memmove(ibuf, ibuf + icur, (size_t)(ilen - icur + 1));
+                    ilen -= icur; icur = 0; ih.pos = -1; d = 1;
+                }
+            } else if (ch == 11) {
+                if (icur < ilen) {
+                    ilen = icur; ibuf[ilen] = '\0'; ih.pos = -1; d = 1;
+                }
+            } else if (ch == 23
+#ifdef CTL_BKSP
+                       || ch == CTL_BKSP
+#endif
+            ) {
+                if (icur > 0) {
+                    int st = word_left(ibuf, icur);
+                    memmove(ibuf + st, ibuf + icur, (size_t)(ilen - icur + 1));
+                    ilen -= (icur - st); icur = st; ih.pos = -1; d = 1;
+                }
+#ifdef CTL_DEL
+            } else if (ch == CTL_DEL) {
+                if (icur < ilen) {
+                    int en = word_right(ibuf, ilen, icur);
+                    memmove(ibuf + icur, ibuf + en, (size_t)(ilen - en + 1));
+                    ilen -= (en - icur); ih.pos = -1; d = 1;
+                }
+#endif
+            } else if (ch == KEY_DC) {
+                if (icur < ilen) {
+                    memmove(ibuf + icur, ibuf + icur + 1, (size_t)(ilen-- - icur));
+                    ih.pos = -1; d = 1;
+                }
+            } else if (ch == 127 || ch == 8 || ch == KEY_BACKSPACE) {
+                if (icur > 0) {
+                    memmove(ibuf + icur - 1, ibuf + icur, (size_t)(ilen-- - icur + 1));
+                    icur--; ih.pos = -1; d = 1;
+                }
+            } else if (ch < KEY_MIN && is_asc((unsigned char)ch) && ilen + 1 < IN_SZ - 1) {
+                memmove(ibuf + icur + 1, ibuf + icur, (size_t)(ilen++ - icur + 1));
+                ibuf[icur++] = (char)ch;
+                ih.pos = -1; d = 1;
+            }
+        }
+        if (quit) break;
         if (d) draw_in(iw, mx, ibuf, ilen, icur);
     }
     u_in = NULL; if (iw) { werase(iw); wrefresh(iw); delwin(iw); } if (cw) { werase(cw); wrefresh(cw); delwin(cw); }
